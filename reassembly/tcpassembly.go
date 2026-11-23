@@ -421,6 +421,7 @@ type halfconnection struct {
 	created, lastSeen time.Time
 	stream            Stream
 	closed            bool
+	rst               bool // closed by an accepted RST
 	// for stats
 	queuedBytes    int
 	queuedPackets  int
@@ -661,7 +662,6 @@ func (a *Assembler) AssembleWithContext(netFlow gopacket.Flow, t *layers.TCP, ac
 	var half *halfconnection
 	var rev *halfconnection
 
-	a.ret = a.ret[:0]
 	key := key{netFlow, t.TransportFlow()}
 	ci := ac.GetCaptureInfo()
 	timestamp := ci.Timestamp
@@ -686,6 +686,10 @@ func (a *Assembler) AssembleWithContext(netFlow gopacket.Flow, t *layers.TCP, ac
 			conn.mu.Unlock()
 			continue
 		}
+		// A SYN after a RST starts a new connection: complete the old one.
+		if t.SYN && (conn.c2s.rst || conn.s2c.rst) {
+			a.closeConnection(conn)
+		}
 		if t.SYN && conn.c2s.closed && conn.s2c.closed {
 			if *debugLog {
 				log.Printf("%v got SYN on closed connection, replacing it", key)
@@ -697,6 +701,7 @@ func (a *Assembler) AssembleWithContext(netFlow gopacket.Flow, t *layers.TCP, ac
 		break
 	}
 	defer conn.mu.Unlock()
+	a.ret = a.ret[:0]
 	half, rev = conn.halves(key)
 	if half.lastSeen.Before(timestamp) {
 		half.lastSeen = timestamp
@@ -798,6 +803,10 @@ func (a *Assembler) AssembleWithContext(netFlow gopacket.Flow, t *layers.TCP, ac
 	action = a.handleBytes(bytes, seq, half, t.SYN, t.RST || t.FIN, action, ac)
 	if len(a.ret) > 0 {
 		action.nextSeq = a.sendToConnection(conn, half, ac)
+	}
+	// The other half stays open for data sent before the RST.
+	if t.RST && half.closed {
+		half.rst = true
 	}
 	if action.nextSeq != invalidSequence {
 		half.nextSeq = action.nextSeq
@@ -1437,17 +1446,19 @@ func (a *Assembler) FlushAll() (closed int) {
 			conn.mu.Unlock()
 			continue
 		}
-		for _, half := range []*halfconnection{&conn.s2c, &conn.c2s} {
-			for !half.closed {
-				a.skipFlush(conn, half)
-			}
-			if !half.closed {
-				a.closeHalfConnection(conn, half)
-			}
-		}
+		a.closeConnection(conn)
 		conn.mu.Unlock()
 	}
 	return
+}
+
+// closeConnection flushes conn and closes both halves.  conn.mu must be held.
+func (a *Assembler) closeConnection(conn *connection) {
+	for _, half := range []*halfconnection{&conn.s2c, &conn.c2s} {
+		for !half.closed {
+			a.skipFlush(conn, half)
+		}
+	}
 }
 
 func min(a, b int) int {

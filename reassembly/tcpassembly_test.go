@@ -2765,3 +2765,39 @@ func TestPortReuseAfterKeptClose(t *testing.T) {
 		t.Fatalf("second connection on the same 4-tuple: got bytes %q, expected %q", fact.bytes, "firstsecond")
 	}
 }
+
+// Data sent before a RST is still delivered, and a later SYN completes the old
+// connection and starts a new one.
+func TestSYNAfterRSTStartsNewConnection(t *testing.T) {
+	fact := &testPortReuseFactory{}
+	p := NewStreamPool(fact)
+	a := NewAssembler(p)
+	ts := time.Unix(1432538521, 566690000)
+	send := func(dir TCPFlowDirection, tcp layers.TCP) {
+		flow := netFlow
+		tcp.SrcPort, tcp.DstPort = 54842, 80
+		if dir == TCPDirServerToClient {
+			flow = flow.Reverse()
+			tcp.SrcPort, tcp.DstPort = 80, 54842
+		}
+		tcp.SetInternalPortsForTesting()
+		ts = ts.Add(time.Millisecond)
+		ctx := assemblerSimpleContext(gopacket.CaptureInfo{Timestamp: ts})
+		a.AssembleWithContext(flow, &tcp, &ctx)
+	}
+	payload := func(s string) layers.BaseLayer { return layers.BaseLayer{Payload: []byte(s)} }
+
+	send(TCPDirClientToServer, layers.TCP{SYN: true, Seq: 1000})
+	send(TCPDirServerToClient, layers.TCP{SYN: true, ACK: true, Seq: 5000, Ack: 1001})
+	send(TCPDirClientToServer, layers.TCP{ACK: true, Seq: 1001, Ack: 5001, BaseLayer: payload("req")})
+	send(TCPDirClientToServer, layers.TCP{RST: true, Seq: 1004})
+	// The server's response, captured after the client's RST.
+	send(TCPDirServerToClient, layers.TCP{ACK: true, Seq: 5001, Ack: 1004, BaseLayer: payload("resp")})
+	// Out-of-order server data, behind a gap.
+	send(TCPDirServerToClient, layers.TCP{ACK: true, Seq: 5010, Ack: 1004, BaseLayer: payload("late")})
+	// New connection on the same 4-tuple, new ISNs.
+	send(TCPDirClientToServer, layers.TCP{SYN: true, Seq: 2000000})
+	if fact.streams != 2 || string(fact.bytes) != "reqresplate" {
+		t.Fatalf("got %d streams, bytes %q; expected 2, %q", fact.streams, fact.bytes, "reqresplate")
+	}
+}
