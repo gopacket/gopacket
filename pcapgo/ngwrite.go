@@ -41,9 +41,20 @@ var DefaultNgInterface = NgInterface{
 	TimestampResolution: 9,
 }
 
+type countingWriter struct {
+    w io.Writer
+    n int64
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+    n, err := w.w.Write(p)
+    w.n += int64(n)
+    return n, err
+}
+
 // NgWriter holds the internal state of a pcapng file writer. Internally a bufio.NgWriter is used, therefore Flush must be called before closing the underlying file.
 type NgWriter struct {
-	w       *bufio.Writer
+	w       *countingWriter
 	options NgWriterOptions
 	intf    uint32
 	buf     [28]byte
@@ -65,7 +76,7 @@ func NewNgWriter(w io.Writer, linkType layers.LinkType) (*NgWriter, error) {
 // Written files are in little endian format. Interface timestamp resolution is fixed to 9 (to match time.Time).
 func NewNgWriterInterface(w io.Writer, intf NgInterface, options NgWriterOptions) (*NgWriter, error) {
 	ret := &NgWriter{
-		w:       bufio.NewWriter(w),
+		w:       &countingWriter{w: bufio.NewWriter(w)},
 		options: options,
 	}
 	if err := ret.writeSectionHeader(); err != nil {
@@ -413,4 +424,10 @@ func (w *NgWriter) WritePacketWithOptions(ci gopacket.CaptureInfo, data []byte, 
 // Flush writes out buffered data to the storage media. Must be called before closing the underlying file.
 func (w *NgWriter) Flush() error {
 	return w.w.Flush()
+}
+
+// BytesWritten returns the total number of bytes written to the writer,
+// including bytes currently buffered but not yet flushed.
+func (w *NgWriter) BytesWritten() int64 {
+    return w.w.n
 }
