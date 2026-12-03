@@ -8,6 +8,7 @@
 package layers
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 
@@ -50,6 +51,47 @@ func TestPacketICMPv6RouterAdvertisement(t *testing.T) {
 		t.Error("Failed to decode packet:", p.ErrorLayer().Error())
 	}
 	checkLayers(p, []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv6, LayerTypeICMPv6, LayerTypeICMPv6RouterAdvertisement}, t)
+}
+
+func TestICMPv6RouterAdvertisementCaptivePortal(t *testing.T) {
+	for _, tt := range []struct {
+		name, uri   string
+		lengthUnits byte
+	}{
+		{"padded", "https://example.com/%00", 4},
+		{"already aligned", "https://example.com/ab", 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const raHeaderLength = 12
+			wire := make([]byte, raHeaderLength+int(tt.lengthUnits)*8)
+			option := wire[raHeaderLength:]
+			option[0], option[1] = 37, tt.lengthUnits
+			copy(option[2:], tt.uri)
+
+			var decoded ICMPv6RouterAdvertisement
+			if err := decoded.DecodeFromBytes(wire, gopacket.NilDecodeFeedback); err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded.Options) != 1 || decoded.Options[0].Type != ICMPv6OptCaptivePortal {
+				t.Fatalf("expected one Captive Portal option, got %v", decoded.Options)
+			}
+			portal := decoded.Options[0]
+			if !bytes.Equal(portal.Data, option[2:]) {
+				t.Error("decoded Captive Portal option lost its raw payload")
+			}
+			if got := portal.String(); got != "ICMPv6Option(CaptivePortal:"+tt.uri+")" {
+				t.Errorf("Captive Portal option string = %q", got)
+			}
+
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{}, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if got := buf.Bytes(); !bytes.Equal(got, wire) {
+				t.Errorf("serialized RA = %x, want %x", got, wire)
+			}
+		})
+	}
 }
 
 // testPacketICMPv6NeighborSolicitation is the packet:
