@@ -9,7 +9,10 @@ package layers
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -529,6 +532,17 @@ func TestDNP3AssembleStreamPcap(t *testing.T) {
 		t.Errorf("header %+v, %d of %d bytes unparsed", h, len(a.Unparsed), len(f.Data))
 	}
 
+	// AddPayload on the TCP payloads gives the same frames and fragment.
+	var payloads [][]byte
+	for _, pkt := range pkts {
+		payloads = append(payloads, gopacket.NewPacket(pkt, LinkTypeEthernet, gopacket.Default).Layer(LayerTypeTCP).(*TCP).Payload)
+	}
+
+	res := dnp3Payloads(t, &DNP3Assembler{}, payloads)
+	if len(res.frames) != 9 || len(res.fragments) != 1 || len(res.errs) != 0 || len(res.rest) != 0 || !bytes.Equal(res.fragments[0].Data, f.Data) {
+		t.Errorf("AddPayload: %d frames, %d fragments, errors %v, %d bytes left", len(res.frames), len(res.fragments), res.errs, len(res.rest))
+	}
+
 	// Each segment decoded alone: the split frame is left over at the
 	// end of the first and leaves the second without a start.
 	registerDNP3Decoders()
@@ -653,4 +667,311 @@ func FuzzDNP3Assembler(f *testing.F) {
 			dnp3AddStream(t, &a, stream)
 		}
 	})
+}
+
+// testDNP3MaxFrame is the wire size of the longest link frame.
+var testDNP3MaxFrame = dnp3FrameLen(255 - dnp3MinLength)
+
+// dnp3PayloadResult is what AddPayload returned over a run of payloads.
+type dnp3PayloadResult struct {
+	frames    []*DNP3
+	fragments []*DNP3Fragment
+	errs      []error
+	rest      []byte
+}
+
+// dnp3Payloads feeds payloads to a as the segments of one connection,
+// carrying rest between calls, and checks the limits of the assembler.
+func dnp3Payloads(t testing.TB, a *DNP3Assembler, payloads [][]byte) dnp3PayloadResult {
+	t.Helper()
+
+	var res dnp3PayloadResult
+	for _, p := range payloads {
+		frames, fragments, rest, err := a.AddPayload(append(res.rest, p...))
+		if len(rest) >= testDNP3MaxFrame || a.Streams() > dnp3Limit(a.MaxStreams, DNP3MaxStreams) {
+			t.Fatalf("%d octets left, %d streams", len(rest), a.Streams())
+		}
+
+		for _, f := range fragments {
+			if len(f.Data) > dnp3Limit(a.MaxFragment, DNP3MaxFragment) || len(f.Message) > dnp3Limit(a.MaxMessage, DNP3MaxMessage) {
+				t.Fatalf("fragment of %d bytes, message of %d", len(f.Data), len(f.Message))
+			}
+		}
+
+		if j, ok := err.(interface{ Unwrap() []error }); ok {
+			res.errs = append(res.errs, j.Unwrap()...)
+		} else if err != nil {
+			t.Fatalf("error not joined: %v", err)
+		}
+		res.frames = append(res.frames, frames...)
+		res.fragments = append(res.fragments, fragments...)
+		res.rest = rest
+	}
+	return res
+}
+
+// dnp3SamePayloads reports how two runs over the same stream differ.
+func dnp3SamePayloads(got, want dnp3PayloadResult) string {
+	switch {
+	case !reflect.DeepEqual(got.frames, want.frames):
+		return fmt.Sprintf("%d frames, want %d", len(got.frames), len(want.frames))
+	case !reflect.DeepEqual(got.fragments, want.fragments):
+		return fmt.Sprintf("%d fragments, want %d", len(got.fragments), len(want.fragments))
+	case fmt.Sprint(got.errs) != fmt.Sprint(want.errs):
+		return fmt.Sprintf("errors %v, want %v", got.errs, want.errs)
+	case !bytes.Equal(got.rest, want.rest):
+		return fmt.Sprintf("rest %x, want %x", got.rest, want.rest)
+	}
+	return ""
+}
+
+// testDNP3PayloadStream is the byte stream of one connection: garbage, a
+// fragment with a bad frame and its good copy, link control frames, a
+// start with a bad header CRC and a malformed response.
+func testDNP3PayloadStream() []byte {
+	fr := dnp3Split(testDNP3BigResponse(0xc0), 100, 0)
+	bad := bytes.Clone(fr[1])
+	bad[dnp3HeaderLen+3] ^= 0xff
+	badHeader := dnp3Master(0xc0, 0xc0, 0x01, 0x3c, 0x02, 0x06)
+	badHeader[dnp3HeaderCRCOff] ^= 0xff
+
+	return slices.Concat(
+		[]byte{0x00, 0x05, 0x64, 0x01, 0xff, 0x05},
+		fr[0], bad, fr[1], fr[2], fr[3],
+		dnp3Frame(0xc9, 4, 3, nil), dnp3Frame(0x0b, 3, 4, nil),
+		badHeader,
+		dnp3Outstation(testDNP3FIR|testDNP3FIN, []byte{0xc0, 0x81, 0x00, 0x00, 0x1e, 0x02, 0x00, 0x05, 0x03}),
+		testDNP3Stream(),
+		[]byte{0x05, 0x64, 0x0b},
+	)
+}
+
+func TestDNP3AddPayload(t *testing.T) {
+	app := testDNP3BigResponse(0xc0)
+	fr := dnp3Split(app, 100, 0)
+	read := dnp3Master(0xc0, 0xc0, 0x01, 0x3c, 0x02, 0x06)
+	status := dnp3Frame(0xc9, 4, 3, nil)
+	ack := dnp3Frame(0x00, 3, 4, nil)
+	badBlock := bytes.Clone(fr[1])
+	badBlock[dnp3HeaderLen+3] ^= 0xff
+	badHeader := bytes.Clone(read)
+	badHeader[dnp3HeaderCRCOff] ^= 0xff
+	malformed := dnp3Outstation(testDNP3FIR|testDNP3FIN, []byte{0xc0, 0x81, 0x00, 0x00, 0x1e, 0x02, 0x00, 0x05, 0x03})
+
+	// A start octet pair with a bad length, and a lone start octet.
+	garbage := []byte{0x00, 0x05, 0x64, 0x01, 0xff, 0x05}
+
+	tests := []struct {
+		name      string
+		payloads  [][]byte
+		frames    int
+		fragments int
+		errs      []error
+		rest      int
+	}{
+		{"empty", [][]byte{nil, {}}, 0, 0, nil, 0},
+		{"several frames", [][]byte{slices.Concat(read, status, ack, read)}, 4, 2, nil, 0},
+		{"split frame", [][]byte{read[:7], read[7:]}, 1, 1, nil, 0},
+		{"fragment across payloads", [][]byte{slices.Concat(fr[0], fr[1][:20]), slices.Concat(fr[1][20:], fr[2]), fr[3]}, 4, 1, nil, 0},
+		{"garbage", [][]byte{slices.Concat(garbage, read, garbage, read, garbage)}, 2, 2, nil, 5},
+		{"bad header CRC", [][]byte{slices.Concat(read, badHeader, read)}, 2, 2, nil, 0},
+		{"bad block CRC, then a good copy", [][]byte{slices.Concat(fr[0], badBlock, fr[1], fr[2], fr[3])}, 5, 1, []error{ErrDNP3AsmBadCRC}, 0},
+		{"link control", [][]byte{slices.Concat(status, ack)}, 2, 0, nil, 0},
+		{"malformed application", [][]byte{malformed}, 1, 1, nil, 0},
+		{"incomplete frame", [][]byte{read[:len(read)-1]}, 0, 0, nil, len(read) - 1},
+	}
+
+	for _, tc := range tests {
+		var asm DNP3Assembler
+		res := dnp3Payloads(t, &asm, tc.payloads)
+		if len(res.frames) != tc.frames || len(res.fragments) != tc.fragments || len(res.errs) != len(tc.errs) || len(res.rest) != tc.rest {
+			t.Errorf("%s: %d frames, %d fragments, errors %v, rest %x", tc.name, len(res.frames), len(res.fragments), res.errs, res.rest)
+			continue
+		}
+
+		for i, err := range tc.errs {
+			if !errors.Is(res.errs[i], err) {
+				t.Errorf("%s: error %d is %v, want %v", tc.name, i, res.errs[i], err)
+			}
+		}
+	}
+
+	// Frames own their bytes; rest is a capped slice of the payload.
+	var asm DNP3Assembler
+	payload := slices.Concat(fr[0], fr[1], fr[2][:30])
+	frames, fragments, rest, err := asm.AddPayload(payload)
+	if len(frames) != 2 || len(fragments) != 0 || err != nil || &rest[0] != &payload[len(payload)-30] || cap(rest) != 30 {
+		t.Fatalf("aliasing: %d frames, %d fragments, %v, rest %d of cap %d", len(frames), len(fragments), err, len(rest), cap(rest))
+	}
+
+	want := bytes.Clone(frames[0].Contents)
+	clear(payload[:len(payload)-30])
+	if !bytes.Equal(frames[0].Contents, want) || frames[0].Transport.Seq != 0 {
+		t.Errorf("frame changed with its payload: %x", frames[0].Contents)
+	}
+
+	_, fragments, rest, err = asm.AddPayload(append(rest, slices.Concat(fr[2][30:], fr[3])...))
+	if len(fragments) != 1 || !bytes.Equal(fragments[0].Data, app) || len(rest) != 0 || err != nil {
+		t.Errorf("after rest: %d fragments, rest %x, %v", len(fragments), rest, err)
+	}
+
+	// The malformed response is still assembled.
+	if res := dnp3Payloads(t, &DNP3Assembler{}, [][]byte{malformed}); res.frames[0].Application == nil || !errors.Is(res.fragments[0].Err, ErrDNP3BadRange) {
+		t.Errorf("malformed: %+v", res.fragments[0])
+	}
+
+	// A first segment too short for the application header is no error.
+	for _, size := range []int{1, 2, 3} {
+		res := dnp3Payloads(t, &DNP3Assembler{}, [][]byte{slices.Concat(dnp3Split(app, size, 0)...)})
+		if len(res.fragments) != 1 || !bytes.Equal(res.fragments[0].Data, app) || res.fragments[0].Err != nil || len(res.errs) != 0 {
+			t.Errorf("segments of %d: %d fragments, errors %v", size, len(res.fragments), res.errs)
+		}
+	}
+
+	if _, fragments, _, err := (&DNP3Assembler{}).AddPayload(testDNP3Stream()); len(fragments) != 4 || err != nil {
+		t.Errorf("test stream: %d fragments, %v", len(fragments), err)
+	}
+
+	// After a gap, a carried frame start swallows the frames that follow.
+	cut := dnp3Outstation(testDNP3FIR|testDNP3FIN, make([]byte, 180))[:50]
+	next := bytes.Repeat(read, 8)
+	_, _, rest, _ = (&DNP3Assembler{}).AddPayload(cut)
+	if frames, _, _, _ := (&DNP3Assembler{}).AddPayload(append(rest, next...)); len(frames) != 0 {
+		t.Errorf("carried over a gap: %d frames", len(frames))
+	}
+	if frames, _, _, _ := (&DNP3Assembler{}).AddPayload(next); len(frames) != 8 {
+		t.Errorf("dropped at a gap: %d frames", len(frames))
+	}
+
+	// Garbage never piles up in rest.
+	rest = nil
+	junk := bytes.Repeat([]byte{0x05, 0x64, 0x00, 0x05}, 25)
+	for i := 0; i < 1000; i++ {
+		frames, _, rest, err = asm.AddPayload(append(rest, junk...))
+		if len(frames) != 0 || len(rest) >= dnp3HeaderLen || err != nil {
+			t.Fatalf("garbage call %d: %d frames, rest %d octets, %v", i, len(frames), len(rest), err)
+		}
+	}
+}
+
+// testDNP3PcapStream is what outstation 10.0.0.3 sent on one connection
+// of testdata/dnp3.pcap.
+func testDNP3PcapStream(t testing.TB) []byte {
+	var out []byte
+	for _, pkt := range mbReadPcap(t, "testdata/dnp3.pcap") {
+		p := gopacket.NewPacket(pkt, LinkTypeEthernet, gopacket.Default)
+		if tcp, ok := p.Layer(LayerTypeTCP).(*TCP); ok && tcp.SrcPort == 20000 && tcp.DstPort == 2828 {
+			out = append(out, tcp.Payload...)
+		}
+	}
+	return out
+}
+
+// A stream cut into payloads anywhere gives what it gives whole.
+func TestDNP3AddPayloadSplits(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for _, tc := range []struct {
+		name   string
+		stream []byte
+		errs   string
+	}{
+		{"built", testDNP3PayloadStream(), fmt.Sprint([]error{ErrDNP3AsmBadCRC})},
+		{"pcap", testDNP3PcapStream(t), fmt.Sprint([]error(nil))},
+	} {
+		name, stream := tc.name, tc.stream
+		want := dnp3Payloads(t, &DNP3Assembler{}, [][]byte{stream})
+		if len(want.fragments) == 0 || fmt.Sprint(want.errs) != tc.errs {
+			t.Fatalf("%s: %d fragments, errors %v", name, len(want.fragments), want.errs)
+		}
+
+		for i := 0; i <= len(stream); i++ {
+			got := dnp3Payloads(t, &DNP3Assembler{}, [][]byte{stream[:i], stream[i:]})
+			if diff := dnp3SamePayloads(got, want); diff != "" {
+				t.Fatalf("%s cut at %d: %s", name, i, diff)
+			}
+		}
+
+		for i := 0; i < 200; i++ {
+			var payloads [][]byte
+			for rest := stream; len(rest) > 0; {
+				n := min(len(rest), rng.IntN(40))
+				payloads, rest = append(payloads, rest[:n]), rest[n:]
+			}
+
+			got := dnp3Payloads(t, &DNP3Assembler{}, payloads)
+			if diff := dnp3SamePayloads(got, want); diff != "" {
+				t.Fatalf("%s random cuts %d: %s", name, i, diff)
+			}
+		}
+	}
+}
+
+func FuzzDNP3AddPayload(f *testing.F) {
+	f.Add(testDNP3PayloadStream(), []byte{1}, uint8(0))
+	f.Add(testDNP3PayloadStream(), []byte{7, 100, 0}, uint8(1))
+	f.Add(testDNP3Stream(), []byte{0, 3}, uint8(2))
+
+	f.Fuzz(func(t *testing.T, stream, sizes []byte, maxStreams uint8) {
+		want := dnp3Payloads(t, &DNP3Assembler{MaxStreams: int(maxStreams)}, [][]byte{stream})
+		for _, frame := range want.frames {
+			dnp3CheckBounds(t, frame)
+		}
+		for _, frag := range want.fragments {
+			dnp3ExerciseApp(t, frag.Application)
+		}
+
+		// Cut the stream by sizes, zero sizes included.
+		var payloads [][]byte
+		rest := stream
+		for i := 0; len(sizes) > 0 && i < len(stream)+len(sizes); i++ {
+			n := min(len(rest), int(sizes[i%len(sizes)]))
+			payloads, rest = append(payloads, rest[:n]), rest[n:]
+		}
+		payloads = append(payloads, rest)
+
+		got := dnp3Payloads(t, &DNP3Assembler{MaxStreams: int(maxStreams)}, payloads)
+		if diff := dnp3SamePayloads(got, want); diff != "" {
+			t.Fatalf("cut by %v: %s", sizes, diff)
+		}
+	})
+}
+
+func ExampleDNP3Assembler_AddPayload() {
+	// Two TCP segments from an outstation: a response in two link
+	// frames, the second cut between the segments.
+	segments := [][]byte{
+		{
+			0x05, 0x64, 0x0e, 0x44, 0x03, 0x00, 0x04, 0x00, 0x12, 0xe3,
+			0x40, 0xc0, 0x81, 0x00, 0x00, 0x1e, 0x02, 0x00, 0x00, 0xc5, 0x14,
+			0x05, 0x64, 0x0d, 0x44,
+		},
+		{
+			0x03, 0x00, 0x04, 0x00, 0x42, 0x70,
+			0x81, 0x01, 0x01, 0xe8, 0x03, 0x01, 0xd0, 0x07, 0x4c, 0xcf,
+		},
+	}
+
+	var asm DNP3Assembler
+	var rest []byte
+	for _, seg := range segments {
+		frames, fragments, r, err := asm.AddPayload(append(rest, seg...))
+		if err != nil {
+			fmt.Println(err)
+		}
+		rest = r
+		fmt.Printf("%d frame(s), %d octet(s) kept\n", len(frames), len(rest))
+
+		for _, f := range fragments {
+			h := f.Application.Objects[0]
+			for i, obj := range h.Objects {
+				v, _ := h.Value(i)
+				fmt.Printf("%v: g%dv%d point %d = %v\n", f.Application.Function, h.Group, h.Variation, obj.Index, v.(DNP3Analog).Value)
+			}
+		}
+	}
+	// Output:
+	// 1 frame(s), 4 octet(s) kept
+	// 1 frame(s), 0 octet(s) kept
+	// Response: g30v2 point 0 = 1000
+	// Response: g30v2 point 1 = 2000
 }

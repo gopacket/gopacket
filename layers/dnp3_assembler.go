@@ -7,9 +7,12 @@
 package layers
 
 import (
+	"bytes"
 	"container/list"
 	"errors"
 	"fmt"
+
+	"github.com/gopacket/gopacket"
 )
 
 // A DNP3Assembler joins the transport segments of application fragments
@@ -200,6 +203,56 @@ func (a *DNP3Assembler) Add(d *DNP3) (*DNP3Fragment, error) {
 		f.Err = err
 	}
 	return f, nil
+}
+
+// AddPayload takes the next bytes of the DNP3 byte stream of one
+// connection, such as a TCP segment, cuts them into link frames with
+// ScanDNP3 and adds each frame with Add. Use it on transport payloads; use
+// Add on frames already decoded as layers.
+//
+// It returns the frames, in order, the fragments they complete, and rest:
+// the start of a frame not yet complete. Put rest in front of the next
+// payload of the same contiguous stream, and drop it at the end of a
+// datagram or after a gap in a capture. With rest carried, a stream cut
+// anywhere gives what it gives whole. Octets that cannot start a frame
+// are skipped, and so is a start whose header fails its CRC, whatever the
+// CRC policy, so rest never holds more than one frame. Connections may
+// share the assembler, each with its own rest.
+//
+// err joins the errors of the frames Add drops; they do not stop the
+// call. The decode error of an application is in the Err of the fragment
+// that carries it. A frame that starts a fragment also carries its own
+// decode in Application, so one that is not assembled still shows where
+// its parse stopped.
+//
+// The frames hold copies of their bytes. rest is a slice of payload, so
+// use or copy it before payload is reused; it is capped so that appending
+// to it copies.
+func (a *DNP3Assembler) AddPayload(payload []byte) (frames []*DNP3, fragments []*DNP3Fragment, rest []byte, err error) {
+	var errs []error
+	for {
+		// Short of EOF, ScanDNP3 asks for more data rather than fail.
+		n, token, _ := ScanDNP3(payload, false)
+		payload = payload[n:]
+		if token == nil {
+			break
+		}
+
+		// A token is a whole frame: only its application data can fail
+		// to decode, and that is reported with its fragment.
+		d := &DNP3{}
+		_ = d.DecodeFromBytes(bytes.Clone(token), gopacket.NilDecodeFeedback)
+		frames = append(frames, d)
+
+		f, err := a.Add(d)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if f != nil {
+			fragments = append(fragments, f)
+		}
+	}
+	return frames, fragments, payload[:len(payload):len(payload)], errors.Join(errs...)
 }
 
 // stream returns the state of key, most recently used first, dropping
