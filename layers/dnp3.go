@@ -189,6 +189,11 @@ func (f DNP3LinkFunc) String() string {
 
 // DNP3Link is the data link header. FCB and FCV are only set in primary
 // frames and DFC only in secondary frames, where the spec defines them.
+//
+// Control is the octet as decoded, which the other fields break out.
+// Serializing builds the octet from Dir, Function (its PRM bit, not
+// Primary), FCB and FCV or DFC, and takes from Control only bit 5 of a
+// secondary frame, which no other field holds.
 type DNP3Link struct {
 	Length      uint8 // octets from Control to the end of user data, CRCs excluded
 	Control     uint8
@@ -216,6 +221,11 @@ type DNP3Transport struct {
 // (transport FIR). Payload of the embedded BaseLayer holds the bytes after
 // this frame, which may be more frames. LinkIssues flags what a receiver
 // would reject the frame for; it is never a decoding error.
+//
+// Decoding a frame whose block CRCs are valid and serializing it gives
+// the same bytes with no options or FixLengths, and with ComputeChecksums
+// when its header CRC is valid. So does decoding an application fragment,
+// from a frame or a DNP3Assembler, and encoding it with AppendTo.
 type DNP3 struct {
 	BaseLayer
 	Link        DNP3Link
@@ -385,8 +395,9 @@ func (d *DNP3) stripCRCs(blocks []byte, n int) {
 // It loops rather than chaining through NextDecoder so that many frames
 // in one buffer do not each cost a stack frame. A trailing frame that does
 // not delimit, e.g. one cut by segmentation, stays the previous layer's
-// payload, as with Modbus. A frame with malformed application data is
-// added, then its error ends the decode.
+// payload, as with Modbus, so serializing the layers leaves it out. A
+// frame with malformed application data is added, then its error ends
+// the decode.
 func decodeDNP3(data []byte, p gopacket.PacketBuilder) error {
 	d := &DNP3{}
 	if err := d.decodeFrame(data, p); err != nil {
@@ -543,6 +554,18 @@ func (f DNP3AppFunc) headerOnly() bool {
 	return false
 }
 
+// objMode says how a fragment of function f lists its objects.
+func (f DNP3AppFunc) objMode() dnp3ObjMode {
+	switch {
+	case f.IsResponse():
+	case f == DNP3FuncFreezeAtTime || f == DNP3FuncFreezeAtTimeNR:
+		return dnp3TimedHeaders
+	case f.headerOnly():
+		return dnp3HeadersOnly
+	}
+	return dnp3WithValues
+}
+
 // DNP3IIN holds the internal indications of a response: IIN1 in the high
 // byte, IIN2 in the low byte, as they appear on the wire.
 type DNP3IIN uint16
@@ -621,12 +644,20 @@ type DNP3AppControl struct {
 // saying why: an object whose size this decoder does not know, a reserved
 // qualifier code, a bad range, or objects continuing in the next frame of
 // the fragment. Unparsed holds the bytes from that header on.
+//
+// Short is set when the fragment is too short for its application header
+// or, in a response, for its IIN. Unparsed then holds the whole fragment,
+// nil when it is empty, and AppendTo writes Unparsed alone. Control and
+// Function are set when the fragment holds them. Short and Unparsed go
+// together: an application made Short by hand, or no longer Short, needs
+// Unparsed to match.
 type DNP3Application struct {
 	Control  DNP3AppControl
 	Function DNP3AppFunc
 	IIN      DNP3IIN // responses only
 	Objects  []DNP3ObjectHeader
 	Unparsed []byte
+	Short    bool
 }
 
 // DNP3Group is an object group number.
@@ -1067,6 +1098,7 @@ var errDNP3Stop = errors.New("dnp3: stop object parsing")
 // object header it can size.
 func (a *DNP3Application) decode(frag []byte, end dnp3SegmentEnd) error {
 	if len(frag) < dnp3AppHeaderLen {
+		a.short(frag)
 		return ErrDNP3AppTooShort
 	}
 
@@ -1083,21 +1115,14 @@ func (a *DNP3Application) decode(frag []byte, end dnp3SegmentEnd) error {
 
 	if a.Function.IsResponse() {
 		if len(rest) < dnp3IINLen {
+			a.short(frag)
 			return ErrDNP3AppTooShort
 		}
 		a.IIN = DNP3IIN(binary.BigEndian.Uint16(rest))
 		rest = rest[dnp3IINLen:]
 	}
 
-	mode := dnp3WithValues
-	switch {
-	case a.Function.IsResponse():
-	case a.Function == DNP3FuncFreezeAtTime || a.Function == DNP3FuncFreezeAtTimeNR:
-		mode = dnp3TimedHeaders
-	case a.Function.headerOnly():
-		mode = dnp3HeadersOnly
-	}
-
+	mode := a.Function.objMode()
 	lenient := false
 	for len(rest) > 0 {
 		var h DNP3ObjectHeader
@@ -1106,8 +1131,8 @@ func (a *DNP3Application) decode(frag []byte, end dnp3SegmentEnd) error {
 			err = errDNP3Stop
 		}
 
-		// Bytes past a late sized object were never parsed before, so
-		// their errors stop parsing rather than fail the frame.
+		// Past objects sliced by sizes a malformed fragment may get
+		// wrong, errors stop the parse rather than fail the frame.
 		if err != nil && lenient {
 			err = errDNP3Stop
 		}
@@ -1129,9 +1154,18 @@ func (a *DNP3Application) decode(frag []byte, end dnp3SegmentEnd) error {
 		}
 		a.Objects = append(a.Objects, h)
 		rest = rest[n:]
-		lenient = lenient || h.lateSliced(mode)
+		lenient = lenient || h.lenient(mode)
 	}
 	return nil
+}
+
+// short marks the application as too short for its header, keeping
+// frag whole.
+func (a *DNP3Application) short(frag []byte) {
+	a.Short = true
+	if len(frag) > 0 {
+		a.Unparsed = frag
+	}
 }
 
 // decode reads one object header and the objects it covers from b and
@@ -1212,13 +1246,68 @@ func (h *DNP3ObjectHeader) decodeRange(b []byte) (int, error) {
 	return 2 * w, nil
 }
 
+// dnp3ObjKind says how the objects of a header are laid out.
+type dnp3ObjKind uint8
+
+const (
+	dnp3ObjIndexes dnp3ObjKind = iota // prefixes only: a request that lists headers
+	dnp3ObjFixed                      // prefix, then a fixed size value
+	dnp3ObjSized                      // size prefix, then that many bytes
+	dnp3ObjAttrs                      // prefix, then type, length and value
+	dnp3ObjPacked                     // bits per object, no prefix
+	dnp3ObjUnsized                    // cannot be delimited
+)
+
+// dnp3ObjLayout is the layout of the objects of a header: size is the
+// bytes of a fixed object or the bits of a packed one. late marks the
+// objects dnp3LateSized names.
+type dnp3ObjLayout struct {
+	kind dnp3ObjKind
+	size int
+	late bool
+}
+
+// layout returns how the objects of the header are laid out in a
+// fragment read in mode. Objects sized by their prefix are read as such
+// whatever their group, so that the sizes are kept.
+func (h *DNP3ObjectHeader) layout(mode dnp3ObjMode) dnp3ObjLayout {
+	switch {
+	case h.Prefix.IsSize():
+		return dnp3ObjLayout{kind: dnp3ObjSized}
+	case h.Group == DNP3GroupClassData || mode != dnp3WithValues && !h.valuedRequest(mode):
+		return dnp3ObjLayout{kind: dnp3ObjIndexes}
+	case h.Range == DNP3RangeFreeFormat1:
+		// Free format objects are variable sized: each needs a size prefix.
+		return dnp3ObjLayout{kind: dnp3ObjUnsized}
+	case h.Group == DNP3GroupDeviceAttributes && dnp3LateSized(h.Group, h.Variation):
+		return dnp3ObjLayout{kind: dnp3ObjAttrs, late: true}
+	}
+
+	if size, ok := dnp3LateSizes[dnp3GV(h.Group, h.Variation)]; ok {
+		return dnp3ObjLayout{kind: dnp3ObjFixed, size: size, late: true}
+	}
+
+	size, ok := dnp3SizeOf(h.Group, h.Variation)
+	switch {
+	case !ok:
+		return dnp3ObjLayout{kind: dnp3ObjUnsized}
+	case size.bits == 0:
+		return dnp3ObjLayout{kind: dnp3ObjFixed, size: size.bytes}
+	case h.Prefix != DNP3PrefixNone:
+		// Packed objects are only defined without a prefix.
+		return dnp3ObjLayout{kind: dnp3ObjUnsized}
+	}
+	return dnp3ObjLayout{kind: dnp3ObjPacked, size: size.bits}
+}
+
 // decodeObjects slices the objects of the header out of b and returns the
 // bytes they take. Every object takes at least one byte before anything
 // is allocated for it, so a large claimed count costs nothing until the
 // bytes are there.
 func (h *DNP3ObjectHeader) decodeObjects(b []byte, mode dnp3ObjMode) (int, error) {
 	prefix := h.Prefix.Len()
-	if h.Group == DNP3GroupClassData || mode != dnp3WithValues && !h.valuedRequest(mode) {
+	layout := h.layout(mode)
+	if layout.kind == dnp3ObjIndexes {
 		return h.decodeFixed(b, prefix, 0)
 	}
 
@@ -1227,39 +1316,38 @@ func (h *DNP3ObjectHeader) decodeObjects(b []byte, mode dnp3ObjMode) (int, error
 		return 0, nil
 	}
 
-	if h.Prefix.IsSize() {
-		return h.decodeSized(b, prefix)
+	var n int
+	var err error
+	switch layout.kind {
+	case dnp3ObjSized:
+		n, err = h.decodeSized(b, prefix)
+	case dnp3ObjUnsized:
+		return 0, h.unsized()
+	case dnp3ObjPacked:
+		return h.decodePacked(b, layout.size)
+	case dnp3ObjAttrs:
+		n, err = h.decodeAttrs(b, prefix)
+	default:
+		n, err = h.decodeFixed(b, prefix, layout.size)
 	}
 
-	if dnp3LateSized(h.Group, h.Variation) {
-		return h.decodeLate(b, prefix)
-	}
-
-	size, ok := dnp3SizeOf(h.Group, h.Variation)
-	if !ok {
+	// Late sized objects and class data, which has no values to size,
+	// stop the parse rather than fail it when they do not fit.
+	if err != nil && (layout.late || h.Group == DNP3GroupClassData) {
 		return 0, h.unsized()
 	}
+	return n, err
+}
 
-	// Free format objects are variable sized: each needs a size prefix.
-	if h.Range == DNP3RangeFreeFormat1 {
-		return 0, h.unsized()
-	}
-
-	if size.bits == 0 {
-		return h.decodeFixed(b, prefix, size.bytes)
-	}
-
-	// Packed objects are only defined without a prefix.
-	if prefix != 0 {
-		return 0, h.unsized()
-	}
-
-	total := (h.Count*uint64(size.bits) + dnp3BitsPerByte - 1) / dnp3BitsPerByte
+// decodePacked slices Count objects of bits each, packed from the low
+// bits of the first byte.
+func (h *DNP3ObjectHeader) decodePacked(b []byte, bits int) (int, error) {
+	total := (h.Count*uint64(bits) + dnp3BitsPerByte - 1) / dnp3BitsPerByte
 	if total > uint64(len(b)) {
 		return 0, ErrDNP3ObjTruncated
 	}
 	h.Data = b[:total]
-	h.BitsPerObject = uint8(size.bits)
+	h.BitsPerObject = uint8(bits)
 	return int(total), nil
 }
 
@@ -1343,32 +1431,17 @@ func dnp3LateSized(g DNP3Group, v uint8) bool {
 	return ok
 }
 
-// lateSliced reports whether decodeObjects sliced the header through
-// decodeLate in a fragment not read as headers only.
-func (h *DNP3ObjectHeader) lateSliced(mode dnp3ObjMode) bool {
-	return mode != dnp3HeadersOnly && len(h.Objects) > 0 && !h.Prefix.IsSize() && dnp3LateSized(h.Group, h.Variation)
-}
-
-// decodeLate slices objects dnp3LateSized names. Any shortfall stops
-// parsing, as their unknown size did, so no frame that decoded before
-// fails now.
-func (h *DNP3ObjectHeader) decodeLate(b []byte, prefix int) (int, error) {
-	if h.Range == DNP3RangeFreeFormat1 {
-		return 0, h.unsized()
+// lenient reports whether errors past the header stop the parse rather
+// than fail it: the header sliced late sized objects, in a fragment not
+// read as headers only, or class data by sizes that are not all zero.
+func (h *DNP3ObjectHeader) lenient(mode dnp3ObjMode) bool {
+	switch {
+	case len(h.Objects) == 0:
+		return false
+	case h.Group == DNP3GroupClassData:
+		return h.Prefix.IsSize() && len(h.Data) > len(h.Objects)*h.Prefix.Len()
 	}
-
-	var n int
-	var err error
-	if h.Group == DNP3GroupDeviceAttributes {
-		n, err = h.decodeAttrs(b, prefix)
-	} else {
-		n, err = h.decodeFixed(b, prefix, dnp3LateSizes[dnp3GV(h.Group, h.Variation)])
-	}
-
-	if err != nil {
-		return 0, h.unsized()
-	}
-	return n, nil
+	return mode != dnp3HeadersOnly && !h.Prefix.IsSize() && dnp3LateSized(h.Group, h.Variation)
 }
 
 // decodeAttrs slices Count device attributes, each its prefix, a data

@@ -271,7 +271,8 @@ func dnp3Resolved(v DNP3Value, cto time.Time) DNP3Value {
 }
 
 // String returns the application control, function, IIN of a response,
-// object headers and how many bytes were left unparsed, e.g.
+// object headers and how many bytes were left unparsed, or Short and what
+// was read of a fragment too short for its header, e.g.
 // "{Control=FIR|FIN Seq=3 Function=Read Objects=[g60v2 q06; g60v1 q06]}".
 // Relative times resolve against the CTO that precedes their header, as
 // ResolveTime does.
@@ -282,6 +283,14 @@ func (a *DNP3Application) String() string {
 
 	var b strings.Builder
 	b.WriteByte('{')
+	if a.Short && len(a.Unparsed) < dnp3AppHeaderLen {
+		b.WriteString("Short")
+		if len(a.Unparsed) > 0 {
+			fmt.Fprintf(&b, " Unparsed=%d bytes", len(a.Unparsed))
+		}
+		b.WriteByte('}')
+		return b.String()
+	}
 
 	var ctl []string
 	for _, c := range []struct {
@@ -297,7 +306,9 @@ func (a *DNP3Application) String() string {
 	}
 	fmt.Fprintf(&b, "Seq=%d Function=%v", a.Control.Seq, a.Function)
 
-	if a.Function.IsResponse() {
+	if a.Short {
+		b.WriteString(" Short")
+	} else if a.Function.IsResponse() {
 		iin := a.IIN.String()
 		if iin == "" {
 			iin = "0"

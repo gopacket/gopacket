@@ -355,7 +355,10 @@ func TestDNP3ResponseCodes(t *testing.T) {
 		resp := bytes.Clone(short)
 		resp[2] = 0x81
 		wantErr := want.DecodeFromBytes(dnp3Frame(0x44, 3, 4, resp), gopacket.NilDecodeFeedback)
-		got.Application.Function = DNP3FuncResponse
+		if !bytes.Equal(got.Application.Unparsed, short[1:]) || !bytes.Equal(want.Application.Unparsed, resp[1:]) {
+			t.Errorf("short %x: unparsed %x and %x", short, got.Application.Unparsed, want.Application.Unparsed)
+		}
+		got.Application.Function, got.Application.Unparsed, want.Application.Unparsed = DNP3FuncResponse, nil, nil
 		if !errors.Is(gotErr, ErrDNP3AppTooShort) || !errors.Is(wantErr, ErrDNP3AppTooShort) ||
 			!reflect.DeepEqual(got.Application, want.Application) || got.LinkIssues != want.LinkIssues {
 			t.Errorf("short %x: %v %+v %v, want %v %+v %v", short, gotErr, got.Application, got.LinkIssues, wantErr, want.Application, want.LinkIssues)

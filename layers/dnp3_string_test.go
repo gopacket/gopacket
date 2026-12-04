@@ -267,6 +267,11 @@ func TestDNP3ApplicationStrings(t *testing.T) {
 			"{Control=FIR|FIN|CON|UNS Seq=0 Function=Unsolicited Response IIN=0 Objects=[g51v1 q07 n=1 0:2026-11-19T12:00:00.123Z; g2v3 q17 n=1 4:1 Online|State @2026-11-19T12:00:01.134Z]}"},
 		{"no CTO", dnp3Cat(0xf0, 0x82, 0x00, 0x00, 2, 3, 0x17, 1, 4, 0x81, dnp3LE16(1011)),
 			"{Control=FIR|FIN|CON|UNS Seq=0 Function=Unsolicited Response IIN=0 Objects=[g2v3 q17 n=1 4:1 Online|State @CTO+1.011s]}"},
+
+		// A fragment too short for its header prints what it read.
+		{"empty", nil, "{Short}"},
+		{"control octet only", []byte{0xc0}, "{Short Unparsed=1 bytes}"},
+		{"IIN cut", []byte{0xc2, 0x81, 0x00}, "{Control=FIR|FIN Seq=2 Function=Response Short Unparsed=3 bytes}"},
 	}
 
 	for _, tc := range tests {
