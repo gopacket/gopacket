@@ -7,6 +7,7 @@
 package layers
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"testing"
@@ -316,6 +317,55 @@ func TestDNP3AppIDRequest(t *testing.T) {
 		if err != nil || dnp3ObjectList(a) != "0x5a01" || len(a.Objects[0].Objects) != 0 {
 			t.Errorf("function %d, all: %v, %+v", fc, err, a.Objects)
 		}
+	}
+}
+
+func TestDNP3ResponseCodes(t *testing.T) {
+	for f := 0; f <= 255; f++ {
+		if got := DNP3AppFunc(f).IsResponse(); got != (f >= 129) {
+			t.Errorf("function %d: IsResponse %v", f, got)
+		}
+	}
+
+	// An unassigned response code: IIN DeviceRestart, then g30v2 0..0.
+	user := []byte{0xc0, 0xc0, 0x84, 0x80, 0x00, 0x1e, 0x02, 0x00, 0x00, 0x00, 0x01, 0xe8, 0x03}
+	var d DNP3
+	if err := d.DecodeFromBytes(dnp3Frame(0x44, 3, 4, user), gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+
+	a := d.Application
+	if a.IIN != DNP3IINDeviceRestart || dnp3ObjectList(a) != "0x1e02" || len(a.Unparsed) != 0 || d.LinkIssues != 0 {
+		t.Fatalf("outstation: IIN %v objects %s unparsed %x issues %v", a.IIN, dnp3ObjectList(a), a.Unparsed, d.LinkIssues)
+	}
+
+	v, err := a.Objects[0].Value(0)
+	if analog, ok := v.(DNP3Analog); a.Objects[0].State != DNP3HeaderDecoded || err != nil || !ok || analog.Value != 1000 {
+		t.Errorf("g30v2: %v %+v, %v", a.Objects[0].State, v, err)
+	}
+
+	if err := d.DecodeFromBytes(dnp3Frame(0xc4, 4, 3, user), gopacket.NilDecodeFeedback); err != nil || d.LinkIssues != DNP3LinkBadDirection {
+		t.Errorf("from a master: %v, issues %v", err, d.LinkIssues)
+	}
+
+	// Too short for the IIN, as a short response is.
+	for _, short := range [][]byte{{0xc0, 0xc0, 0x84}, {0xc0, 0xc0, 0x84, 0x80}} {
+		var got, want DNP3
+		gotErr := got.DecodeFromBytes(dnp3Frame(0x44, 3, 4, short), gopacket.NilDecodeFeedback)
+		resp := bytes.Clone(short)
+		resp[2] = 0x81
+		wantErr := want.DecodeFromBytes(dnp3Frame(0x44, 3, 4, resp), gopacket.NilDecodeFeedback)
+		got.Application.Function = DNP3FuncResponse
+		if !errors.Is(gotErr, ErrDNP3AppTooShort) || !errors.Is(wantErr, ErrDNP3AppTooShort) ||
+			!reflect.DeepEqual(got.Application, want.Application) || got.LinkIssues != want.LinkIssues {
+			t.Errorf("short %x: %v %+v %v, want %v %+v %v", short, gotErr, got.Application, got.LinkIssues, wantErr, want.Application, want.LinkIssues)
+		}
+	}
+
+	// An unassigned request code carries no IIN.
+	if err := d.DecodeFromBytes(dnp3Frame(0xc4, 4, 3, []byte{0xc0, 0xc0, 0x70, 0x3c, 0x01, 0x06}), gopacket.NilDecodeFeedback); err != nil ||
+		d.Application.IIN != 0 || dnp3ObjectList(d.Application) != "0x3c01" || d.LinkIssues != 0 {
+		t.Errorf("request 0x70: %v, IIN %v objects %s issues %v", err, d.Application.IIN, dnp3ObjectList(d.Application), d.LinkIssues)
 	}
 }
 

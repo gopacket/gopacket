@@ -523,10 +523,11 @@ func (f DNP3AppFunc) String() string {
 	return fmt.Sprintf("Unknown(%d)", uint8(f))
 }
 
-// IsResponse reports whether f is sent by an outstation, and so is
-// followed by internal indications.
+// IsResponse reports whether f is in the response half of the code space,
+// 129 to 255, sent by an outstation and followed by internal indications.
+// Codes above 131 are unassigned.
 func (f DNP3AppFunc) IsResponse() bool {
-	return f == DNP3FuncResponse || f == DNP3FuncUnsolicited || f == DNP3FuncAuthResponse
+	return f >= DNP3FuncResponse
 }
 
 // headerOnly reports whether a request with function f lists object
