@@ -278,3 +278,104 @@ func TestDNP3VirtualRange(t *testing.T) {
 		}
 	}
 }
+
+// SELECT, OPERATE and DIRECT_OPERATE_NR of g41v2, with 1 and 2 octet
+// index prefixes, and the echo of a response.
+func TestDNP3AnalogOutputCommands(t *testing.T) {
+	q17 := []byte{0x29, 0x02, 0x17, 0x01, 0x05, 0xe8, 0x03, 0x00}
+	q28 := []byte{0x29, 0x02, 0x28, 0x02, 0x00, 0x0a, 0x01, 0x64, 0x00, 0x00, 0x0b, 0x01, 0x9c, 0xff, 0x00}
+	tests := []struct {
+		name    string
+		app     []byte
+		prefix  DNP3PrefixCode
+		indexes []uint32
+		values  []DNP3AnalogCommand
+	}{
+		{"select", slices.Concat([]byte{0xc0, 0x03}, q17), DNP3PrefixIndex1, []uint32{5}, []DNP3AnalogCommand{{Value: 1000, Format: DNP3NumInt16}}},
+		{"operate", slices.Concat([]byte{0xc1, 0x04}, q28), DNP3PrefixIndex2, []uint32{266, 267},
+			[]DNP3AnalogCommand{{Value: 100, Format: DNP3NumInt16}, {Value: -100, Format: DNP3NumInt16}}},
+		{"direct operate no ack", slices.Concat([]byte{0xc2, 0x06}, q28), DNP3PrefixIndex2, []uint32{266, 267},
+			[]DNP3AnalogCommand{{Value: 100, Format: DNP3NumInt16}, {Value: -100, Format: DNP3NumInt16}}},
+		{"response", []byte{0xc0, 0x81, 0x00, 0x00, 0x29, 0x02, 0x17, 0x01, 0x05, 0xe8, 0x03, 0x04}, DNP3PrefixIndex1, []uint32{5},
+			[]DNP3AnalogCommand{{Value: 1000, Format: DNP3NumInt16, Status: DNP3StatusNotSupported}}},
+	}
+
+	for _, tc := range tests {
+		a, err := dnp3App(t, tc.app...)
+		if err != nil || dnp3ObjectList(a) != "0x2902" || len(a.Unparsed) != 0 {
+			t.Errorf("%s: %v, objects %s unparsed %x", tc.name, err, dnp3ObjectList(a), a.Unparsed)
+			continue
+		}
+
+		h := a.Objects[0]
+		if h.Prefix != tc.prefix || h.Count != uint64(len(tc.indexes)) || len(h.Objects) != len(tc.indexes) {
+			t.Errorf("%s: header %+v", tc.name, h)
+			continue
+		}
+
+		for i, want := range tc.values {
+			v, err := h.Value(i)
+			if err != nil || v != want || h.Objects[i].Index != tc.indexes[i] {
+				t.Errorf("%s: object %d at %d: %+v, %v; want %+v at %d", tc.name, i, h.Objects[i].Index, v, err, want, tc.indexes[i])
+			}
+		}
+	}
+}
+
+// Requests that list headers only: READs limited by a count, the freeze
+// functions, and functions with no objects at all.
+func TestDNP3HeaderOnlyRequests(t *testing.T) {
+	tests := []struct {
+		name    string
+		app     []byte
+		objects string
+		counts  []uint64
+	}{
+		{"read events, 1 octet count", []byte{0xc0, 0x01, 0x02, 0x00, 0x07, 0x05}, "0x0200", []uint64{5}},
+		{"read events, 2 octet count", []byte{0xc0, 0x01, 0x16, 0x00, 0x08, 0x2c, 0x01, 0x04, 0x01, 0x08, 0x02, 0x00}, "0x1600,0x0401", []uint64{300, 2}},
+		{"read class 1, limited", []byte{0xc0, 0x01, 0x3c, 0x02, 0x07, 0x0a, 0x3c, 0x03, 0x08, 0x10, 0x00}, "0x3c02,0x3c03", []uint64{10, 16}},
+		{"immediate freeze no ack", []byte{0xc0, 0x08, 0x14, 0x00, 0x06}, "0x1400", []uint64{0}},
+		{"freeze and clear", []byte{0xc0, 0x09, 0x14, 0x00, 0x00, 0x00, 0x03}, "0x1400", []uint64{4}},
+		{"freeze and clear no ack", []byte{0xc0, 0x0a, 0x14, 0x00, 0x07, 0x02, 0x3c, 0x01, 0x06}, "0x1400,0x3c01", []uint64{2, 0}},
+		{"delay measurement", []byte{0xc0, 0x17}, "", nil},
+		{"record current time", []byte{0xc0, 0x18}, "", nil},
+	}
+
+	for _, tc := range tests {
+		a, err := dnp3App(t, tc.app...)
+		if err != nil || dnp3ObjectList(a) != tc.objects || len(a.Unparsed) != 0 {
+			t.Errorf("%s: %v, objects %s unparsed %x", tc.name, err, dnp3ObjectList(a), a.Unparsed)
+			continue
+		}
+
+		for i, h := range a.Objects {
+			if h.State != DNP3HeaderDecoded || h.Count != tc.counts[i] || len(h.Data) != 0 || h.Objects != nil {
+				t.Errorf("%s: header %d %+v, want count %d and no data", tc.name, i, h, tc.counts[i])
+			}
+		}
+	}
+}
+
+// g21v2, 16-bit frozen counters with flags, at 2 octet start and stop
+// indexes 256 and 257.
+func TestDNP3FrozenCounterRange(t *testing.T) {
+	a, err := dnp3App(t, 0xc0, 0x81, 0x00, 0x00, 0x15, 0x02, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01, 0x09, 0x00, 0x21, 0xff, 0xff)
+	if err != nil || dnp3ObjectList(a) != "0x1502" || len(a.Unparsed) != 0 {
+		t.Fatalf("%v, objects %s unparsed %x", err, dnp3ObjectList(a), a.Unparsed)
+	}
+
+	h := a.Objects[0]
+	if h.Range != DNP3RangeStartStop2 || h.Start != 256 || h.Stop != 257 || h.Count != 2 {
+		t.Fatalf("header %+v", h)
+	}
+
+	for i, want := range []DNP3Counter{
+		{Flags: dnp3Fl(DNP3FlagsCounter, 0x01), Value: 9, Format: DNP3NumUint16},
+		{Flags: dnp3Fl(DNP3FlagsCounter, 0x21), Value: 65535, Format: DNP3NumUint16},
+	} {
+		v, err := h.Value(i)
+		if err != nil || v != want || h.Objects[i].Index != uint32(256+i) {
+			t.Errorf("object %d at %d: %+v, %v; want %+v", i, h.Objects[i].Index, v, err, want)
+		}
+	}
+}

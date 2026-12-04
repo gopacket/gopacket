@@ -9,6 +9,7 @@ package layers
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -407,13 +408,23 @@ func TestDNP3AssembleMessage(t *testing.T) {
 	}
 }
 
-// Every frame of the test captures is a whole fragment: the assembler
-// must return the objects the frame decode shows, for each of them.
-// tshark 4.7 lists 88 and 18 object headers; the 12 more of dnp3.pcap
-// are in four STOP_APPL requests, whose objects it does not parse.
+// The assembler returns a fragment on the frame that ends it, as tshark
+// shows it. A fragment in one frame has the objects the frame decode
+// shows. tshark lists 88 and 18 object headers in dnp3.pcap and
+// dnp3-2.pcap; the 12 more of dnp3.pcap are in four STOP_APPL requests,
+// whose objects it does not parse. In the other captures the counts
+// agree. A frame that does not end a fragment has no row values.
 func TestDNP3AssemblePcap(t *testing.T) {
 	registerDNP3Decoders()
-	for path, want := range map[string]int{"testdata/dnp3.pcap": 100, "testdata/dnp3-2.pcap": 18} {
+	for path, want := range map[string]int{
+		"testdata/dnp3.pcap": 100, "testdata/dnp3-2.pcap": 18, "testdata/dnp3-dataset.pcap": 8,
+		"testdata/dnp3-file-write.pcap": 6, "testdata/dnp3-auth.pcap": 4, "testdata/dnp3-read.pcap": 11,
+	} {
+		rows := map[int]dnp3PcapFrame{}
+		for _, row := range testDNP3PcapFrames[path] {
+			rows[row.frame] = row
+		}
+
 		var asm DNP3Assembler
 		headers := 0
 		for i, pkt := range mbReadPcap(t, path) {
@@ -425,22 +436,150 @@ func TestDNP3AssemblePcap(t *testing.T) {
 				}
 
 				f, err := asm.Add(d)
-				if err != nil || (f == nil) != (d.Application == nil) {
+				if err != nil || (f != nil) != d.Transport.FIN {
 					t.Fatalf("%s frame %d: %v, %v", path, i+1, f, err)
 				}
+				row, ok := rows[i+1]
 				if f == nil {
+					if ok && (row.alFunc != -1 || row.iin != 0 || row.objects != "") {
+						t.Errorf("%s frame %d: no fragment, want %+v", path, i+1, row)
+					}
 					continue
 				}
 
-				if dnp3ObjectList(f.Application) != dnp3ObjectList(d.Application) || len(f.Message) != 1 {
+				if (f.Segments == 1 && dnp3ObjectList(f.Application) != dnp3ObjectList(d.Application)) || len(f.Message) != 1 {
 					t.Errorf("%s frame %d: assembled %q, frame %q, message %d", path, i+1, dnp3ObjectList(f.Application), dnp3ObjectList(d.Application), len(f.Message))
 				}
 				headers += len(f.Application.Objects)
+
+				if objs, diff := testDNP3PcapDiffs[path][i+1]; diff {
+					row.objects = objs
+				}
+				a := f.Application
+				if ok && (int(a.Function) != row.alFunc || a.IIN != row.iin || dnp3ObjectList(a) != row.objects) {
+					t.Errorf("%s frame %d: function %d IIN %v objects %q, want %+v", path, i+1, a.Function, a.IIN, dnp3ObjectList(a), row)
+				}
 			}
 		}
 
 		if headers != want {
 			t.Errorf("%s: %d object headers, want %d", path, headers, want)
+		}
+	}
+}
+
+// A WRITE of g112v0 sent as 9 link frames in 2 TCP segments, the fifth
+// frame split across them. tshark 4.4.19 counts 4 frames in the first
+// segment, 5 in the second, and shows the fragment as malformed with
+// objects 0x7000; this decoder leaves the header Unsized without an error.
+func TestDNP3AssembleStreamPcap(t *testing.T) {
+	var asm DNP3Assembler
+	var stream []byte
+	var frags []*DNP3Fragment
+	var perSegment []int
+	pkts := mbReadPcap(t, "testdata/dnp3-vto.pcap")
+	for _, pkt := range pkts {
+		stream = append(stream, gopacket.NewPacket(pkt, LinkTypeEthernet, gopacket.Default).Layer(LayerTypeTCP).(*TCP).Payload...)
+		frames := 0
+		for {
+			adv, frame, err := ScanDNP3(stream, false)
+			if err != nil || adv == 0 {
+				break
+			}
+			stream = stream[adv:]
+			frames++
+
+			var d DNP3
+			if err := d.DecodeFromBytes(frame, gopacket.NilDecodeFeedback); err != nil || !d.CRCValid() {
+				t.Fatalf("frame %d: %v, CRC valid %v", frames, err, d.CRCValid())
+			}
+
+			// The first frame lists the header it cannot size; the
+			// others continue the fragment.
+			if a := d.Application; d.Transport.FIR != (a != nil) || (a != nil && (dnp3ObjectList(a) != "0x7000" || a.Objects[0].State != DNP3HeaderUnsized)) {
+				t.Errorf("frame %d: transport %+v application %+v", frames, d.Transport, a)
+			}
+
+			f, err := asm.Add(&d)
+			if err != nil {
+				t.Fatalf("frame %d: %v", frames, err)
+			}
+			if f != nil {
+				frags = append(frags, f)
+			}
+		}
+		perSegment = append(perSegment, frames)
+	}
+
+	if !reflect.DeepEqual(perSegment, []int{4, 5}) || len(stream) != 0 {
+		t.Fatalf("frames per segment %v, %d bytes left", perSegment, len(stream))
+	}
+
+	if len(frags) != 1 {
+		t.Fatalf("%d fragments", len(frags))
+	}
+
+	f := frags[0]
+	a := f.Application
+	if f.Segments != 9 || f.Err != nil || a.Function != DNP3FuncWrite || dnp3ObjectList(a) != "0x7000" {
+		t.Fatalf("fragment of %d segments: %v, function %v objects %s", f.Segments, f.Err, a.Function, dnp3ObjectList(a))
+	}
+
+	if h := a.Objects[0]; h.State != DNP3HeaderUnsized || h.Qualifier != 0x01 || h.Count != 65536 || len(a.Unparsed) != len(f.Data)-2 {
+		t.Errorf("header %+v, %d of %d bytes unparsed", h, len(a.Unparsed), len(f.Data))
+	}
+
+	// Each segment decoded alone: the split frame is left over at the
+	// end of the first and leaves the second without a start.
+	registerDNP3Decoders()
+	first := gopacket.NewPacket(pkts[0], LinkTypeEthernet, testDNP3Opts)
+	if n := len(first.Layers()); first.ErrorLayer() != nil || n != 3+4 {
+		t.Errorf("first segment alone: %d layers, error %v", n, first.ErrorLayer())
+	}
+
+	second := gopacket.NewPacket(pkts[1], LinkTypeEthernet, testDNP3Opts)
+	if el := second.ErrorLayer(); el == nil || !errors.Is(el.Error(), ErrDNP3BadStart) || second.Layer(LayerTypeDNP3) != nil {
+		t.Errorf("second segment alone: error %v", el)
+	}
+}
+
+// Frames whose link function carries no user data are not assembled,
+// though the frame decode still reads what they hold.
+func TestDNP3AssembleLinkFunctions(t *testing.T) {
+	// A READ with FIR and FIN set, which would restart a fragment.
+	read := []byte{0xc0, 0xc0, 0x01, 0x3c, 0x01, 0x06}
+	tests := []struct {
+		name string
+		ctl  byte
+	}{
+		{"undefined primary function 5", 0xc5},
+		{"undefined primary function 10", 0xca},
+		{"test link states", 0xf2},
+		{"reset link states", 0xc0},
+		{"request link status", 0xc9},
+	}
+
+	fr := dnp3Split(testDNP3BigResponse(0xc0), 100, 0)
+	for _, tc := range tests {
+		var d DNP3
+		if err := d.DecodeFromBytes(dnp3Frame(tc.ctl, 4, 3, read), gopacket.NilDecodeFeedback); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+
+		if d.Transport != (DNP3Transport{FIR: true, FIN: true}) || d.Application == nil || d.Application.Function != DNP3FuncRead {
+			t.Errorf("%s: transport %+v application %+v", tc.name, d.Transport, d.Application)
+		}
+
+		var asm DNP3Assembler
+		if f, err := asm.Add(&d); f != nil || err != nil || asm.Streams() != 0 {
+			t.Errorf("%s: %+v, %v, %d streams", tc.name, f, err, asm.Streams())
+		}
+
+		// On the stream of a fragment, between its frames, it is passed
+		// over.
+		frames := [][]byte{fr[0], fr[1], dnp3Frame(tc.ctl&^0x80, 3, 4, read), fr[2], fr[3]}
+		if frags, errs := dnp3AddAll(t, &asm, frames); len(frags) != 1 || len(errs) != 0 || frags[0].Segments != 4 {
+			t.Errorf("%s: %d fragments, errors %v", tc.name, len(frags), errs)
 		}
 	}
 }
