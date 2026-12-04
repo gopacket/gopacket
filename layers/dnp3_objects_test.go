@@ -530,7 +530,7 @@ func TestDNP3ValueStrings(t *testing.T) {
 		{dnp3Fl(DNP3FlagsBinaryOutput, 0x8c).String(), "CommLost|RemoteForced|State"},
 		{dnp3Fl(DNP3FlagsCounter, 0x61).String(), "Online|Rollover|Discontinuity"},
 		{dnp3Fl(DNP3FlagsAnalogInput, 0xe2).String(), "Restart|OverRange|ReferenceErr|Reserved(0x80)"},
-		{dnp3Fl(DNP3FlagsAnalogOutput, 0x31).String(), "Online|LocalForced|Reserved(0x20)"},
+		{dnp3Fl(DNP3FlagsAnalogOutput, 0x31).String(), "Online|LocalForced|OverRange"},
 		{DNP3Flags{Raw: 0xff}.String(), ""},
 		{DNP3DoubleBitOn.String(), "Determined On"},
 		{DNP3DoubleBit(4).String(), "Unknown(4)"},
@@ -564,6 +564,42 @@ func TestDNP3ValueStrings(t *testing.T) {
 	c := DNP3ControlCode(0xb3)
 	if c.Op() != DNP3OpLatchOn || !c.Queue() || !c.Clear() || c.TripClose() != DNP3TripCloseTrip {
 		t.Errorf("control code %#x: %v %v %v %v", uint8(c), c.Op(), c.Queue(), c.Clear(), c.TripClose())
+	}
+}
+
+// Analog output status names bits 5 and 6 as analog inputs do; binary
+// output status leaves them reserved.
+func TestDNP3OutputFlags(t *testing.T) {
+	tests := []struct {
+		g      DNP3Group
+		v      uint8
+		data   []byte
+		want   string
+		refErr bool
+	}{
+		{40, 2, []byte{0x61, 0xe8, 0x03}, "Online|OverRange|ReferenceErr", true},
+		{42, 2, []byte{0x61, 0xe8, 0x03}, "Online|OverRange|ReferenceErr", true},
+		{40, 2, []byte{0x80, 0xe8, 0x03}, "Reserved(0x80)", false},
+		{10, 2, []byte{0x61}, "Online|Reserved(0x60)", false},
+	}
+
+	for _, tc := range tests {
+		v, err := dnp3Decode(tc.g, tc.v, tc.data)
+		if err != nil {
+			t.Errorf("g%dv%d: %v", tc.g, tc.v, err)
+			continue
+		}
+
+		var f DNP3Flags
+		switch v := v.(type) {
+		case DNP3Analog:
+			f = v.Flags
+		case DNP3Binary:
+			f = v.Flags
+		}
+		if f.String() != tc.want || f.Has(DNP3FlagReferenceErr) != tc.refErr {
+			t.Errorf("g%dv%d flags %#02x: %q, ReferenceErr %v", tc.g, tc.v, tc.data[0], f.String(), f.Has(DNP3FlagReferenceErr))
+		}
 	}
 }
 

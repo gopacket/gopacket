@@ -192,7 +192,7 @@ func TestDNP3FlagFamilies(t *testing.T) {
 		{DNP3FlagsAnalogInput, DNP3FlagReferenceErr, true},
 		{DNP3FlagsAnalogInput, DNP3FlagState, false},
 		{DNP3FlagsAnalogOutput, DNP3FlagLocalForced, true},
-		{DNP3FlagsAnalogOutput, DNP3FlagOverRange, false},
+		{DNP3FlagsAnalogOutput, DNP3FlagOverRange, true},
 		{DNP3FlagsAnalogOutput, DNP3FlagOnline | DNP3FlagState, false},
 		{DNP3FlagsAnalogOutput, 0, false},
 		{DNP3FlagsAbsent, DNP3FlagOnline, false},
