@@ -9,6 +9,7 @@ package layers
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"testing"
@@ -726,6 +727,7 @@ func dnp3ExerciseApp(t *testing.T, a *DNP3Application) {
 	for hi := range a.Objects {
 		h := &a.Objects[hi]
 		_, _ = a.CTO(hi)
+		_ = h.String()
 
 		n := len(h.Objects)
 		if h.BitsPerObject != 0 {
@@ -757,6 +759,7 @@ func FuzzDNP3Values(f *testing.F) {
 		_ = d.DecodeFromBytes(data, gopacket.NilDecodeFeedback)
 		if d.Application != nil {
 			dnp3ExerciseApp(t, d.Application)
+			dnp3CheckString(t, d.Application.String(), len(data))
 		}
 
 		// As one object: group, variation, value bytes.
@@ -769,5 +772,8 @@ func FuzzDNP3Values(f *testing.F) {
 			t.Fatal("nil value without error")
 		}
 		dnp3Exercise(nil, 0, v)
+		if v != nil {
+			dnp3CheckString(t, fmt.Sprint(v), len(data))
+		}
 	})
 }

@@ -616,6 +616,7 @@ func dnp3AddStream(t *testing.T, a *DNP3Assembler, stream []byte) {
 			t.Fatalf("fragment of %d bytes, message of %d", len(f.Data), len(f.Message))
 		}
 		dnp3ExerciseApp(t, f.Application)
+		dnp3CheckString(t, f.String(), len(f.Data))
 	}
 
 	if a.Streams() > dnp3Limit(a.MaxStreams, DNP3MaxStreams) {

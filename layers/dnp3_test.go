@@ -982,6 +982,8 @@ func FuzzDNP3(f *testing.F) {
 		_, ds := decodeDNP3Packet(t, data)
 		for _, d := range ds {
 			dnp3CheckBounds(t, d)
+			s, _ := strings.CutPrefix(gopacket.LayerString(d), "DNP3\t")
+			dnp3CheckString(t, s, len(data))
 		}
 
 		var d DNP3
