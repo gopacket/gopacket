@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -89,6 +90,75 @@ func TestDNP3RequestValues(t *testing.T) {
 	a, err = dnp3App(t, 0xc0, 0x01, 0x46, 0x05, 0x5b, 0x01, 0x08, 0x00, 0x78, 0x56)
 	if !errors.Is(err, ErrDNP3ObjTruncated) || len(a.Unparsed) != 8 {
 		t.Errorf("cut g70v5: %v, unparsed %x", err, a.Unparsed)
+	}
+}
+
+func TestDNP3FreezeAtTime(t *testing.T) {
+	// g50v2: time 0 and a 60 s interval, then the points to freeze.
+	timed := []byte{0x32, 0x02, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0xea, 0x00, 0x00}
+	tests := []struct {
+		name    string
+		fc      byte
+		points  []byte
+		objects string
+		count   uint64
+		data    int
+		indexes []uint32
+	}{
+		{"range", 0x0b, []byte{0x14, 0x00, 0x00, 0x00, 0x03}, "0x3202,0x1400", 4, 0, nil},
+		{"count", 0x0b, []byte{0x14, 0x00, 0x07, 0x04}, "0x3202,0x1400", 4, 0, nil},
+		{"index list", 0x0b, []byte{0x14, 0x00, 0x17, 0x02, 0x00, 0x03}, "0x3202,0x1400", 2, 2, []uint32{0, 3}},
+		{"wide index list", 0x0b, []byte{0x14, 0x00, 0x28, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00}, "0x3202,0x1400", 2, 4, []uint32{0, 3}},
+		{"no ack", 0x0c, []byte{0x14, 0x00, 0x00, 0x00, 0x03}, "0x3202,0x1400", 4, 0, nil},
+		{"more follows", 0x0c, []byte{0x14, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x00, 0x06}, "0x3202,0x1400,0x1e00", 4, 0, nil},
+	}
+
+	for _, tc := range tests {
+		a, err := dnp3App(t, slices.Concat([]byte{0xc1, tc.fc}, timed, tc.points)...)
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+
+		if got := dnp3ObjectList(a); got != tc.objects || len(a.Unparsed) != 0 {
+			t.Errorf("%s: objects %q unparsed %x, want %q", tc.name, got, a.Unparsed, tc.objects)
+			continue
+		}
+
+		v, err := a.Objects[0].Value(0)
+		if td, ok := v.(DNP3TimeDate); err != nil || !ok || td.Interval != 60000 {
+			t.Errorf("%s: g50v2 %+v, %v", tc.name, v, err)
+		}
+
+		h := a.Objects[1]
+		var indexes []uint32
+		for _, o := range h.Objects {
+			indexes = append(indexes, o.Index)
+		}
+		if h.State != DNP3HeaderDecoded || h.Count != tc.count || len(h.Data) != tc.data || !reflect.DeepEqual(indexes, tc.indexes) {
+			t.Errorf("%s: g20v0 state %v count %d data %x indexes %v", tc.name, h.State, h.Count, h.Data, indexes)
+		}
+
+		// The points read as in an immediate freeze.
+		frz, err := dnp3App(t, slices.Concat([]byte{0xc1, 0x07}, tc.points)...)
+		if err != nil || !reflect.DeepEqual(frz.Objects[0], h) {
+			t.Errorf("%s: immediate freeze %+v, %v, want %+v", tc.name, frz.Objects[0], err, h)
+		}
+	}
+
+	// A READ of the time carries no value.
+	a, err := dnp3App(t, 0xc1, 0x01, 0x32, 0x01, 0x07, 0x01, 0x3c, 0x01, 0x06)
+	if got := dnp3ObjectList(a); err != nil || got != "0x3201,0x3c01" || len(a.Objects[0].Data) != 0 {
+		t.Errorf("time read: %v, objects %s data %x", err, got, a.Objects[0].Data)
+	}
+
+	// A bad header past an aggressive mode request stops the parse.
+	a, err = dnp3App(t, 0xc1, 0x0b,
+		0x78, 0x03, 0x07, 0x01, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+		0x14, 0x00, 0x00, 0x05, 0x03,
+	)
+	if err != nil || !bytes.Equal(a.Unparsed, []byte{0x14, 0x00, 0x00, 0x05, 0x03}) || a.Objects[len(a.Objects)-1].State != DNP3HeaderBadRange {
+		t.Errorf("aggressive mode freeze at time: %v, objects %s unparsed %x", err, dnp3ObjectList(a), a.Unparsed)
 	}
 }
 

@@ -425,8 +425,9 @@ const (
 type dnp3ObjMode uint8
 
 const (
-	dnp3WithValues  dnp3ObjMode = iota
-	dnp3HeadersOnly             // e.g. a READ request: indexes at most
+	dnp3WithValues   dnp3ObjMode = iota
+	dnp3HeadersOnly              // e.g. a READ request: indexes at most
+	dnp3TimedHeaders             // FREEZE_AT_TIME: headers only but the g50 time
 )
 
 // DNP3AppFunc is an application layer function code.
@@ -1088,7 +1089,11 @@ func (a *DNP3Application) decode(frag []byte, end dnp3SegmentEnd) error {
 	}
 
 	mode := dnp3WithValues
-	if !a.Function.IsResponse() && a.Function.headerOnly() {
+	switch {
+	case a.Function.IsResponse():
+	case a.Function == DNP3FuncFreezeAtTime || a.Function == DNP3FuncFreezeAtTimeNR:
+		mode = dnp3TimedHeaders
+	case a.Function.headerOnly():
 		mode = dnp3HeadersOnly
 	}
 
@@ -1212,7 +1217,7 @@ func (h *DNP3ObjectHeader) decodeRange(b []byte) (int, error) {
 // bytes are there.
 func (h *DNP3ObjectHeader) decodeObjects(b []byte, mode dnp3ObjMode) (int, error) {
 	prefix := h.Prefix.Len()
-	if h.Group == DNP3GroupClassData || mode == dnp3HeadersOnly && !h.valuedRequest() {
+	if h.Group == DNP3GroupClassData || mode != dnp3WithValues && !h.valuedRequest(mode) {
 		return h.decodeFixed(b, prefix, 0)
 	}
 
@@ -1260,10 +1265,11 @@ func (h *DNP3ObjectHeader) decodeObjects(b []byte, mode dnp3ObjMode) (int, error
 // valuedRequest reports whether the header carries object values even in
 // a request that otherwise lists headers only: objects sized by their
 // prefix, e.g. the g70v5 naming the file block to READ, and the g120v3
-// aggressive mode request that may lead any request. Wireshark makes the
-// same two exceptions.
-func (h *DNP3ObjectHeader) valuedRequest() bool {
-	return h.Prefix.IsSize() || h.Group == DNP3GroupAuthentication && h.Variation == dnp3AuthAggrVar
+// aggressive mode request that may lead any request, as in Wireshark;
+// and the g50 time and interval of a FREEZE_AT_TIME.
+func (h *DNP3ObjectHeader) valuedRequest(mode dnp3ObjMode) bool {
+	return h.Prefix.IsSize() || h.Group == DNP3GroupAuthentication && h.Variation == dnp3AuthAggrVar ||
+		mode == dnp3TimedHeaders && h.Group == DNP3GroupTime
 }
 
 // unsized marks the header as one whose objects cannot be delimited and
@@ -1337,9 +1343,9 @@ func dnp3LateSized(g DNP3Group, v uint8) bool {
 }
 
 // lateSliced reports whether decodeObjects sliced the header through
-// decodeLate.
+// decodeLate in a fragment not read as headers only.
 func (h *DNP3ObjectHeader) lateSliced(mode dnp3ObjMode) bool {
-	return mode == dnp3WithValues && len(h.Objects) > 0 && !h.Prefix.IsSize() && dnp3LateSized(h.Group, h.Variation)
+	return mode != dnp3HeadersOnly && len(h.Objects) > 0 && !h.Prefix.IsSize() && dnp3LateSized(h.Group, h.Variation)
 }
 
 // decodeLate slices objects dnp3LateSized names. Any shortfall stops
