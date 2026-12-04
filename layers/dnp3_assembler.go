@@ -44,8 +44,10 @@ const (
 	DNP3MaxMessage = 16
 )
 
-// Errors returned by DNP3Assembler.Add. Each names why a frame, and the
-// fragment it belonged to, was dropped.
+// Errors of a DNP3Assembler. Add returns the first four, each naming why
+// a frame was dropped: ErrDNP3AsmBadCRC the frame alone, the others with
+// the fragment it belonged to. ErrDNP3AsmMessage is reported in
+// DNP3Fragment.Err.
 var (
 	ErrDNP3AsmBadCRC   = errors.New("DNP3 assembler: frame fails its CRC")
 	ErrDNP3AsmNoStart  = errors.New("DNP3 assembler: segment without a fragment in progress")
@@ -60,8 +62,8 @@ type DNP3CRCPolicy uint8
 
 // DNP3CRCPolicy values.
 const (
-	// DNP3CRCDrop drops the frame and the fragment in progress, as a
-	// device does. It is the default.
+	// DNP3CRCDrop drops the frame alone, as a link layer does: the
+	// fragment in progress waits for a good copy. It is the default.
 	DNP3CRCDrop DNP3CRCPolicy = iota
 	// DNP3CRCKeep assembles the frame all the same, e.g. for captures
 	// whose checksums were rewritten.
@@ -157,8 +159,10 @@ func (a *DNP3Assembler) Streams() int {
 // Add takes the next link frame of a capture, in order, and returns the
 // fragment it completes. It returns nil, nil for a frame that completes
 // none: a link control frame, or a segment of a fragment still in
-// progress. It returns an error when the frame is dropped; the
-// assembler then waits for the next start of a fragment on that stream.
+// progress. It returns an error when the frame is dropped. A frame
+// dropped for its CRC touches no stream, so the fragment in progress
+// continues with the next good frame; after any other error the
+// assembler waits for the next start of a fragment on that stream.
 //
 // d may be reused after Add returns: its user data is copied.
 func (a *DNP3Assembler) Add(d *DNP3) (*DNP3Fragment, error) {
@@ -166,11 +170,12 @@ func (a *DNP3Assembler) Add(d *DNP3) (*DNP3Fragment, error) {
 		return nil, nil
 	}
 
-	s := a.stream(dnp3StreamKey{src: d.Link.Source, dst: d.Link.Destination, dir: d.Link.Dir})
+	// The addresses of a frame that fails its CRC cannot be trusted.
 	if a.CRC == DNP3CRCDrop && !d.CRCValid() {
-		s.reset()
 		return nil, ErrDNP3AsmBadCRC
 	}
+
+	s := a.stream(dnp3StreamKey{src: d.Link.Source, dst: d.Link.Destination, dir: d.Link.Dir})
 
 	if err := s.add(d, dnp3Limit(a.MaxFragment, DNP3MaxFragment)); err != nil {
 		return nil, err

@@ -251,6 +251,87 @@ func TestDNP3AssembleCRC(t *testing.T) {
 	}
 }
 
+// A frame that fails a CRC is dropped alone: the fragment in progress
+// waits for a good copy, and no stream is touched.
+func TestDNP3AssembleBadFrame(t *testing.T) {
+	app := testDNP3BigResponse(0xc0)
+	fr := dnp3Split(app, 100, 0)
+	corrupt := func(i int) []byte {
+		b := bytes.Clone(fr[1])
+		b[i] ^= 0xff
+		return b
+	}
+
+	for _, tc := range []struct {
+		name string
+		bad  []byte
+	}{
+		{"header CRC", corrupt(dnp3HeaderCRCOff)},
+		{"block data", corrupt(dnp3HeaderLen + 3)},
+		{"block CRC", corrupt(len(fr[1]) - 1)},
+	} {
+		var asm DNP3Assembler
+		frags, errs := dnp3AddAll(t, &asm, [][]byte{fr[0], tc.bad, fr[1], fr[2], fr[3]})
+		if len(frags) != 1 || len(errs) != 1 || !errors.Is(errs[0], ErrDNP3AsmBadCRC) {
+			t.Errorf("%s, then a good copy: %d fragments, errors %v", tc.name, len(frags), errs)
+			continue
+		}
+
+		if f := frags[0]; !bytes.Equal(f.Data, app) || f.Segments != 4 || f.Err != nil {
+			t.Errorf("%s: %d segments, %d bytes, %v", tc.name, f.Segments, len(f.Data), f.Err)
+		}
+	}
+
+	// Without a good copy the next segment is out of sequence.
+	var asm DNP3Assembler
+	frags, errs := dnp3AddAll(t, &asm, [][]byte{fr[0], corrupt(dnp3HeaderLen + 3), fr[2]})
+	if len(frags) != 0 || len(errs) != 2 || !errors.Is(errs[1], ErrDNP3AsmSequence) {
+		t.Errorf("no copy: %d fragments, errors %v", len(frags), errs)
+	}
+
+	// The stream waits for the next start of a fragment.
+	_, errs = dnp3AddAll(t, &asm, [][]byte{fr[3]})
+	frags, errs2 := dnp3AddAll(t, &asm, dnp3Split(app, 100, 4))
+	if len(errs) != 1 || !errors.Is(errs[0], ErrDNP3AsmNoStart) || len(frags) != 1 || len(errs2) != 0 || !bytes.Equal(frags[0].Data, app) {
+		t.Errorf("after the sequence error: errors %v, then %d fragments, errors %v", errs, len(frags), errs2)
+	}
+
+	// A bad frame does not refresh its stream: with two streams in
+	// progress, a third evicts the one idle the longest.
+	small := []byte{0xc0, 0x81, 0x00, 0x00, 1, 2, 0x00, 0, 1, 0x01, 0x81}
+	y0 := dnp3Frame(0x44, 3, 5, append([]byte{testDNP3FIR}, small[:6]...))
+	y1 := dnp3Frame(0x44, 3, 5, append([]byte{testDNP3FIN | 1}, small[6:]...))
+	z0 := dnp3Frame(0x44, 3, 6, append([]byte{testDNP3FIR}, small[:6]...))
+
+	asm = DNP3Assembler{MaxStreams: 2}
+	frags, errs = dnp3AddAll(t, &asm, [][]byte{fr[0], y0, corrupt(dnp3HeaderLen + 3), z0, y1, fr[1]})
+	if len(frags) != 1 || frags[0].Source != 5 || len(errs) != 2 || !errors.Is(errs[0], ErrDNP3AsmBadCRC) || !errors.Is(errs[1], ErrDNP3AsmNoStart) {
+		t.Errorf("eviction: %d fragments, errors %v", len(frags), errs)
+	}
+
+	// A bad frame from other addresses neither takes a stream nor evicts
+	// the live one.
+	other := dnp3Frame(0x44, 7, 8, []byte{testDNP3FIR | testDNP3FIN, 0xc0, 0x81, 0x00, 0x00})
+	other[len(other)-1] ^= 0xff
+
+	asm = DNP3Assembler{MaxStreams: 1}
+	frags, errs = dnp3AddAll(t, &asm, [][]byte{fr[0], other, fr[1], fr[2], fr[3]})
+	if len(frags) != 1 || len(errs) != 1 || asm.Streams() != 1 {
+		t.Errorf("other addresses: %d fragments, errors %v, %d streams", len(frags), errs, asm.Streams())
+	}
+
+	asm = DNP3Assembler{}
+	if _, errs = dnp3AddAll(t, &asm, [][]byte{other}); len(errs) != 1 || asm.Streams() != 0 {
+		t.Errorf("bad first frame: errors %v, %d streams", errs, asm.Streams())
+	}
+
+	// Kept, a bad frame is assembled and its repeat ignored.
+	asm = DNP3Assembler{CRC: DNP3CRCKeep}
+	if frags, errs = dnp3AddAll(t, &asm, [][]byte{fr[0], corrupt(len(fr[1]) - 1), fr[1], fr[2], fr[3]}); len(frags) != 1 || len(errs) != 0 {
+		t.Errorf("keep: %d fragments, errors %v", len(frags), errs)
+	}
+}
+
 // A response in several fragments: each decodes alone, and the last
 // lists them all in order.
 func TestDNP3AssembleMessage(t *testing.T) {
