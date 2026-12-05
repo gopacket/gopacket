@@ -346,8 +346,22 @@ type dnp3PcapFrame struct {
 	objects string
 }
 
-// testDNP3PcapFrames is what tshark 4.7 reports for each DNP3 frame of
-// testdata/dnp3.pcap and testdata/dnp3-2.pcap.
+// testDNP3PcapFrames is what tshark reports for each DNP3 frame of the
+// test captures: tshark 4.7 for dnp3.pcap and dnp3-2.pcap, tshark 4.4.19
+// for the others. tshark shows a fragment on the frame that ends it.
+//
+// The other dnp3-*.pcap captures are from
+// github.com/ITI/ICS-Security-Tools, pcaps/dnp3/ at commit
+// 9b826091e7ba3fbdd5997d31e116f29e09cbbb48, licensed CC BY 4.0
+// (https://creativecommons.org/licenses/by/4.0/). They are copied
+// unchanged under new names:
+//
+//	dnp3-auth.pcap            auth_change_session_keys.pcap
+//	dnp3-crob-malformed.pcap  direct_operate_crob_malform_but_good_crc.pcap
+//	dnp3-dataset.pcap         dataset_exchange.pcap
+//	dnp3-file-write.pcap      file_write.pcap
+//	dnp3-read.pcap            read_and_response.pcap
+//	dnp3-vto.pcap             write_vto_empty_string.pcap
 var testDNP3PcapFrames = map[string][]dnp3PcapFrame{
 	"testdata/dnp3.pcap": {
 		{4, 10, 0x44, 3, 4, 0xe6, 130, 0x1000, ""},
@@ -468,6 +482,35 @@ var testDNP3PcapFrames = map[string][]dnp3PcapFrame{
 		{31, 11, 0xc4, 4, 3, 0xdb, 1, 0, "0xff00"},
 		{32, 10, 0x44, 3, 4, 0xc2, 129, 0x0006, ""},
 	},
+	"testdata/dnp3-dataset.pcap": {
+		{1, 18, 0xc4, 4, 3, 0xc5, 1, 0, "0x00d5,0x00d7"},
+		{2, 32, 0x44, 3, 4, 0xc8, 129, 0x0000, "0x00d5,0x00d7"},
+		{3, 13, 0xc4, 4, 3, 0xc6, 1, 0, "0x5501"},
+		{4, 181, 0x44, 3, 4, 0xc9, 129, 0x0000, "0x5501"},
+		{5, 13, 0xc4, 4, 3, 0xc7, 1, 0, "0x5601"},
+		// tshark marks the g86 descriptor malformed; this decoder reads it.
+		{6, 253, 0x44, 3, 4, 0xca, 129, 0x0000, "0x5601"},
+	},
+	"testdata/dnp3-file-write.pcap": {
+		{1, 56, 0xc4, 4, 3, 0xe8, 25, 0, "0x4603"},
+		{2, 29, 0x44, 3, 4, 0xf4, 129, 0x0000, "0x4604"},
+		{3, 31, 0xc4, 4, 3, 0xe9, 2, 0, "0x4605"},
+		{4, 25, 0x44, 3, 4, 0xf5, 129, 0x0000, "0x4606"},
+		{5, 27, 0xc4, 4, 3, 0xea, 26, 0, "0x4604"},
+		{6, 29, 0x44, 3, 4, 0xf6, 129, 0x0000, "0x4604"},
+	},
+	"testdata/dnp3-auth.pcap": {
+		{4, 14, 0xc4, 4, 3, 0xc0, 32, 0, "0x7804"},
+		{5, 31, 0x44, 3, 4, 0xc0, 131, 0x9000, "0x7805"},
+		{6, 84, 0xc4, 4, 3, 0xc1, 32, 0, "0x7806"},
+		{7, 47, 0x44, 3, 4, 0xc1, 131, 0x9000, "0x7805"},
+	},
+	// The response is a fragment in frames 6 and 8.
+	"testdata/dnp3-read.pcap": {
+		{4, 20, 0xc4, 10, 1, 0xc0, 1, 0, "0x3c02,0x3c03,0x3c04,0x3c01"},
+		{6, 255, 0x44, 1, 10, 0x53, -1, 0, ""},
+		{8, 26, 0x44, 1, 10, 0x94, 129, 0x0000, "0x0102,0x0302,0x1401,0x1501,0x1e01,0x0a02,0x2801"},
+	},
 }
 
 // testDNP3PcapDiffs lists frames where this decoder and Wireshark list
@@ -525,6 +568,11 @@ func TestDNP3Pcap(t *testing.T) {
 			if d.Application != nil {
 				got.alFunc = int(d.Application.Function)
 				got.iin = d.Application.IIN
+			}
+
+			// TestDNP3AssemblePcap checks fragments in several frames.
+			if len(d.UserData) > 0 && (!d.Transport.FIR || !d.Transport.FIN) {
+				got.alFunc, got.iin, got.objects = want.alFunc, want.iin, want.objects
 			}
 
 			if objs, ok := testDNP3PcapDiffs[path][want.frame]; ok {
@@ -586,6 +634,34 @@ func TestDNP3Malformed(t *testing.T) {
 	err := d.DecodeFromBytes(testPacketDNP3Malformed[testDNP3EthHeaderLen:], gopacket.NilDecodeFeedback)
 	if !errors.Is(err, ErrDNP3ObjTruncated) || !d.CRCValid() || d.Link.Destination != 10 || d.Application.Function != DNP3FuncOperate {
 		t.Errorf("err %v header CRC ok %v bad blocks %d", err, d.HeaderCRCOK, d.BadBlocks)
+	}
+}
+
+// A DIRECT_OPERATE claims two CROBs and holds one, with good CRCs. The
+// assembler returns the fragment with its error and the header that
+// decoded, as tshark 4.4.19 shows it: malformed, objects 0x0c01.
+func TestDNP3MalformedPcap(t *testing.T) {
+	registerDNP3Decoders()
+	pkts := mbReadPcap(t, "testdata/dnp3-crob-malformed.pcap")
+	p := gopacket.NewPacket(pkts[0], LinkTypeEthernet, testDNP3Opts)
+	d, ok := p.Layer(LayerTypeDNP3).(*DNP3)
+	if !ok || !d.CRCValid() {
+		t.Fatalf("no DNP3 layer with valid CRCs: %v", p.ErrorLayer())
+	}
+
+	var asm DNP3Assembler
+	f, err := asm.Add(d)
+	if err != nil || f == nil || !errors.Is(f.Err, ErrDNP3ObjTruncated) {
+		t.Fatalf("fragment %+v, %v", f, err)
+	}
+
+	a := f.Application
+	if a.Function != DNP3FuncDirectOperate || dnp3ObjectList(a) != "0x0c01" || len(a.Unparsed) != 18 {
+		t.Fatalf("application %+v", a)
+	}
+
+	if h := a.Objects[0]; h.Qualifier != 0x28 || h.State != DNP3HeaderTruncated || h.Count != 2 || h.Objects != nil {
+		t.Errorf("header %+v", h)
 	}
 }
 
@@ -760,8 +836,13 @@ func TestDNP3Objects(t *testing.T) {
 		{"size prefix past data", []byte{0xc0, 0x81, 0x00, 0x00, 0x46, 0x05, 0x5b, 0x01, 0xff, 0xff, 1}, "0x4605", 7, ErrDNP3ObjTruncated},
 		{"count zero", []byte{0xc0, 0x81, 0x00, 0x00, 0x1e, 0x01, 0x07, 0x00, 0x3c, 0x01, 0x06}, "0x1e01,0x3c01", 0, nil},
 		{"free format no size", []byte{0xc0, 0x81, 0x00, 0x00, 0x1e, 0x01, 0x0b, 0x01, 0x00}, "0x1e01", 5, nil},
-		{"response IIN cut", []byte{0xc0, 0x81, 0x00}, "", 0, ErrDNP3AppTooShort},
-		{"header cut", []byte{0xc0}, "", 0, ErrDNP3AppTooShort},
+		{"response IIN cut", []byte{0xc0, 0x81, 0x00}, "", 3, ErrDNP3AppTooShort},
+		{"header cut", []byte{0xc0}, "", 1, ErrDNP3AppTooShort},
+		{"size prefixed class data", []byte{0xc0, 0x01, 0x3c, 0x02, 0x47, 0x01, 0x01, 0xaa, 0x3c, 0x03, 0x06}, "0x3c02,0x3c03", 0, nil},
+		{"size prefixed class data past data", []byte{0xc0, 0x01, 0x3c, 0x02, 0x47, 0x01, 0x05}, "0x3c02", 5, nil},
+		{"bad range past zero sized class data", []byte{0xc0, 0x01, 0x3c, 0x02, 0x47, 0x01, 0x00, 0x01, 0x02, 0x00, 0x05, 0x04}, "0x3c02,0x0102", 5, ErrDNP3BadRange},
+		{"bad range past a late sized header without objects", []byte{0xc0, 0x81, 0x00, 0x00, 0x78, 0x03, 0x07, 0x00, 0x01, 0x02, 0x00, 0x05, 0x04}, "0x7803,0x0102", 5, ErrDNP3BadRange},
+		{"headers misread past size prefixed class data", []byte{0xc1, 0x02, 0x3c, 0x04, 0x47, 0x01, 0x02, 0x01, 0x00, 0x46, 0x04, 0x5b, 0x03, 0x02, 0x03, 0x02, 0x00, 0x17, 0x03, 0x00, 0x03, 0x30}, "0x3c04,0x4604", 13, nil},
 	}
 
 	// A header that fails is listed last, its State saying why.
@@ -906,6 +987,8 @@ func FuzzDNP3(f *testing.F) {
 		_, ds := decodeDNP3Packet(t, data)
 		for _, d := range ds {
 			dnp3CheckBounds(t, d)
+			s, _ := strings.CutPrefix(gopacket.LayerString(d), "DNP3\t")
+			dnp3CheckString(t, s, len(data))
 		}
 
 		var d DNP3

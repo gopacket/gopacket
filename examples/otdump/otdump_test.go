@@ -58,6 +58,13 @@ var captureCases = []captureCase{
 	{"s7commplus-1511-opc.pcap", layers.LayerTypeTPKT, 29, 29, ""},
 	{"dnp3.pcap", layers.LayerTypeDNP3, 93, 93, ""},
 	{"dnp3-2.pcap", layers.LayerTypeDNP3, 22, 22, ""},
+	// tshark 4.4.19. dnp3-vto.pcap splits a frame across two segments.
+	{"dnp3-auth.pcap", layers.LayerTypeDNP3, 4, 4, ""},
+	{"dnp3-crob-malformed.pcap", layers.LayerTypeDNP3, 1, 1, ""},
+	{"dnp3-dataset.pcap", layers.LayerTypeDNP3, 6, 6, ""},
+	{"dnp3-file-write.pcap", layers.LayerTypeDNP3, 6, 6, ""},
+	{"dnp3-read.pcap", layers.LayerTypeDNP3, 3, 3, ""},
+	{"dnp3-vto.pcap", layers.LayerTypeDNP3, 9, 9, ""},
 	{"iec104.pcap", layers.LayerTypeIEC104, 115, 115, ""},
 	{"iec104_sq.pcap", layers.LayerTypeIEC104, 4, 4, ""},
 	// NULL (loopback) link type.

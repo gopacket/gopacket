@@ -9,6 +9,7 @@ package layers
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"testing"
@@ -198,7 +199,7 @@ func TestDNP3ValueVectors(t *testing.T) {
 	}
 }
 
-// testDNP3PcapValue is one object value as tshark 4.7 shows it.
+// testDNP3PcapValue is one object value of a test capture.
 type testDNP3PcapValue struct {
 	path   string
 	frame  int
@@ -258,24 +259,94 @@ var testDNP3PcapValues = []testDNP3PcapValue{
 	// NOT_SUPPORTED.
 	{"testdata/dnp3-2.pcap", 4, 0, 0, 34463, DNP3CROB{Code: 0x03, Count: 1, OnTime: 100, OffTime: 100}},
 	{"testdata/dnp3-2.pcap", 5, 0, 0, 34463, DNP3CROB{Code: 0x03, Count: 1, OnTime: 100, OffTime: 100, Status: DNP3StatusNotSupported}},
+
+	// Values of the ITI captures as tshark 4.4.19 shows them. tshark
+	// reads the permissions of g70v3 from the object size field, 42.
+	{"testdata/dnp3-file-write.pcap", 1, 0, 0, 0, DNP3FileCommand{Created: time.Date(2015, time.March, 27, 7, 45, 49, 0, time.UTC),
+		Permissions: 0x1ff, Size: 9, Mode: 2, MaxBlock: 1024, RequestID: 6, Name: "./helloworld.txt"}},
+	{"testdata/dnp3-file-write.pcap", 2, 0, 0, 0, DNP3FileStatus{Handle: 0x12345678, MaxBlock: 1024, RequestID: 6, Text: []byte{}}},
+	{"testdata/dnp3-file-write.pcap", 3, 0, 0, 0, DNP3FileTransport{Handle: 0x12345678, Last: true, Data: []byte("hi there ")}},
+	{"testdata/dnp3-file-write.pcap", 4, 0, 0, 0, DNP3FileTransportStatus{Handle: 0x12345678, Last: true, Text: []byte{}}},
+	{"testdata/dnp3-file-write.pcap", 5, 0, 0, 0, DNP3FileStatus{Handle: 0x12345678, RequestID: 7, Text: []byte{}}},
+
+	// The response of frames 6 and 8: every point offline with RESTART
+	// set, value 0. The g40v1 points are in frame 8.
+	{"testdata/dnp3-read.pcap", 8, 0, 0, 0, DNP3Binary{Flags: dnp3Fl(DNP3FlagsBinaryInput, 0x02)}},
+	{"testdata/dnp3-read.pcap", 8, 2, 9, 9, DNP3Counter{Flags: dnp3Fl(DNP3FlagsCounter, 0x02), Format: DNP3NumUint32}},
+	{"testdata/dnp3-read.pcap", 8, 3, 0, 0, DNP3Counter{Flags: dnp3Fl(DNP3FlagsCounter, 0x02), Format: DNP3NumUint32}},
+	{"testdata/dnp3-read.pcap", 8, 4, 5, 5, DNP3Analog{Flags: dnp3Fl(DNP3FlagsAnalogInput, 0x02), Format: DNP3NumInt32}},
+	{"testdata/dnp3-read.pcap", 8, 6, 9, 9, DNP3Analog{Flags: dnp3Fl(DNP3FlagsAnalogOutput, 0x02), Format: DNP3NumInt32}},
+
+	// Device attributes 213 and 215 as unsigned integers.
+	{"testdata/dnp3-dataset.pcap", 2, 0, 0, 0, DNP3Attribute{Type: DNP3AttrUint, Data: []byte{1, 0, 0, 0}}},
+	{"testdata/dnp3-dataset.pcap", 2, 1, 0, 0, DNP3Attribute{Type: DNP3AttrUint, Data: []byte{3, 0, 0, 0}}},
+
+	{"testdata/dnp3-auth.pcap", 4, 0, 0, 0, DNP3AuthKeyStatusReq{User: 1}},
+	{"testdata/dnp3-auth.pcap", 5, 0, 0, 0, DNP3AuthKeyStatus{Seq: 1, User: 1, KeyWrap: 1, KeyStatus: 2, Challenge: []byte("stev"), MAC: []byte{}}},
+	{"testdata/dnp3-auth.pcap", 7, 0, 0, 0, DNP3AuthKeyStatus{Seq: 2, User: 1, KeyWrap: 1, KeyStatus: 1, MACAlgorithm: 4, Challenge: []byte("stev"),
+		MAC: []byte{0x26, 0x27, 0x61, 0xd7, 0x33, 0x36, 0x0e, 0x63, 0x38, 0xe3, 0xca, 0x1e, 0x7d, 0x24, 0xf9, 0x65}}},
+
+	// tshark does not dissect data set objects: these are this decoder's.
+	{"testdata/dnp3-dataset.pcap", 4, 0, 0, 0, testDNP3Prototype},
+	{"testdata/dnp3-dataset.pcap", 6, 0, 1, 1, DNP3DataSetDescriptor{Elements: []DNP3DescriptorElement{
+		{Code: DNP3DescriptorID, Ancillary: []byte{1}},
+		{Code: DNP3DescriptorName, Ancillary: []byte("Fdr 11-A Fault")},
+		{Code: DNP3DescriptorPrototype, Ancillary: dnp3Cat(testDNP3UUID, "Fault Data")},
+	}}},
+}
+
+// testDNP3UUID is the prototype UUID of testdata/dnp3-dataset.pcap.
+var testDNP3UUID = []byte{0xc2, 0xf4, 0x10, 0x10, 0x65, 0xb3, 0x11, 0xd1, 0xa2, 0x9f, 0x00, 0xaa, 0x00, 0xc1, 0x5a, 0x82}
+
+// testDNP3Prototype is the g85v1 data set prototype of frame 4 of
+// testdata/dnp3-dataset.pcap.
+var testDNP3Prototype = DNP3DataSetDescriptor{Elements: []DNP3DescriptorElement{
+	{Code: DNP3DescriptorID, Ancillary: []byte{0}},
+	{Code: DNP3DescriptorUUID, Ancillary: testDNP3UUID},
+	{Code: DNP3DescriptorNamespace, Ancillary: []byte("Earth Relaying Org")},
+	{Code: DNP3DescriptorName, Ancillary: []byte("Feeder Fault")},
+	{Code: DNP3DescriptorDataElement, Type: DNP3AttrFloat, MaxLength: 8, Ancillary: []byte("Current Phs A")},
+	{Code: DNP3DescriptorDataElement, Type: DNP3AttrFloat, MaxLength: 8, Ancillary: []byte("Current Phs B")},
+	{Code: DNP3DescriptorDataElement, Type: DNP3AttrFloat, MaxLength: 8, Ancillary: []byte("Current Phs C")},
+	{Code: DNP3DescriptorDataElement, Type: DNP3AttrFloat, MaxLength: 8, Ancillary: []byte("Current Grnd")},
+	{Code: DNP3DescriptorDataElement, Type: DNP3AttrBits, MaxLength: 2, Ancillary: []byte("Triggers")},
+	{Code: DNP3DescriptorDataElement, Type: DNP3AttrVString, MaxLength: 8, Ancillary: []byte("Fault Class")},
+	{Code: DNP3DescriptorDataElement, Type: DNP3AttrUint, MaxLength: 4, Ancillary: []byte("Dist")},
+}}
+
+// dnp3PcapFragments assembles the frames of a capture and returns each
+// fragment by the frame that ends it.
+func dnp3PcapFragments(t *testing.T, path string) map[int]*DNP3Application {
+	t.Helper()
+	out := map[int]*DNP3Application{}
+	var asm DNP3Assembler
+	for i, pkt := range mbReadPcap(t, path) {
+		for _, l := range gopacket.NewPacket(pkt, LinkTypeEthernet, testDNP3Opts).Layers() {
+			if d, ok := l.(*DNP3); ok {
+				if f, _ := asm.Add(d); f != nil {
+					out[i+1] = f.Application
+				}
+			}
+		}
+	}
+	return out
 }
 
 func TestDNP3ValuePcap(t *testing.T) {
 	registerDNP3Decoders()
-	pcaps := map[string][][]byte{}
+	frags := map[string]map[int]*DNP3Application{}
 	for _, tc := range testDNP3PcapValues {
-		if pcaps[tc.path] == nil {
-			pcaps[tc.path] = mbReadPcap(t, tc.path)
+		if frags[tc.path] == nil {
+			frags[tc.path] = dnp3PcapFragments(t, tc.path)
 		}
 
-		p := gopacket.NewPacket(pcaps[tc.path][tc.frame-1], LinkTypeEthernet, testDNP3Opts)
-		d, ok := p.Layer(LayerTypeDNP3).(*DNP3)
-		if !ok || d.Application == nil || tc.header >= len(d.Application.Objects) {
+		a := frags[tc.path][tc.frame]
+		if a == nil || tc.header >= len(a.Objects) {
 			t.Errorf("%s frame %d: no header %d", tc.path, tc.frame, tc.header)
 			continue
 		}
 
-		h := &d.Application.Objects[tc.header]
+		h := &a.Objects[tc.header]
 		got, err := h.Value(tc.object)
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s frame %d header %d object %d: %+v, %v; want %+v", tc.path, tc.frame, tc.header, tc.object, got, err, tc.want)
@@ -530,7 +601,7 @@ func TestDNP3ValueStrings(t *testing.T) {
 		{dnp3Fl(DNP3FlagsBinaryOutput, 0x8c).String(), "CommLost|RemoteForced|State"},
 		{dnp3Fl(DNP3FlagsCounter, 0x61).String(), "Online|Rollover|Discontinuity"},
 		{dnp3Fl(DNP3FlagsAnalogInput, 0xe2).String(), "Restart|OverRange|ReferenceErr|Reserved(0x80)"},
-		{dnp3Fl(DNP3FlagsAnalogOutput, 0x31).String(), "Online|LocalForced|Reserved(0x20)"},
+		{dnp3Fl(DNP3FlagsAnalogOutput, 0x31).String(), "Online|LocalForced|OverRange"},
 		{DNP3Flags{Raw: 0xff}.String(), ""},
 		{DNP3DoubleBitOn.String(), "Determined On"},
 		{DNP3DoubleBit(4).String(), "Unknown(4)"},
@@ -564,6 +635,42 @@ func TestDNP3ValueStrings(t *testing.T) {
 	c := DNP3ControlCode(0xb3)
 	if c.Op() != DNP3OpLatchOn || !c.Queue() || !c.Clear() || c.TripClose() != DNP3TripCloseTrip {
 		t.Errorf("control code %#x: %v %v %v %v", uint8(c), c.Op(), c.Queue(), c.Clear(), c.TripClose())
+	}
+}
+
+// Analog output status names bits 5 and 6 as analog inputs do; binary
+// output status leaves them reserved.
+func TestDNP3OutputFlags(t *testing.T) {
+	tests := []struct {
+		g      DNP3Group
+		v      uint8
+		data   []byte
+		want   string
+		refErr bool
+	}{
+		{40, 2, []byte{0x61, 0xe8, 0x03}, "Online|OverRange|ReferenceErr", true},
+		{42, 2, []byte{0x61, 0xe8, 0x03}, "Online|OverRange|ReferenceErr", true},
+		{40, 2, []byte{0x80, 0xe8, 0x03}, "Reserved(0x80)", false},
+		{10, 2, []byte{0x61}, "Online|Reserved(0x60)", false},
+	}
+
+	for _, tc := range tests {
+		v, err := dnp3Decode(tc.g, tc.v, tc.data)
+		if err != nil {
+			t.Errorf("g%dv%d: %v", tc.g, tc.v, err)
+			continue
+		}
+
+		var f DNP3Flags
+		switch v := v.(type) {
+		case DNP3Analog:
+			f = v.Flags
+		case DNP3Binary:
+			f = v.Flags
+		}
+		if f.String() != tc.want || f.Has(DNP3FlagReferenceErr) != tc.refErr {
+			t.Errorf("g%dv%d flags %#02x: %q, ReferenceErr %v", tc.g, tc.v, tc.data[0], f.String(), f.Has(DNP3FlagReferenceErr))
+		}
 	}
 }
 
@@ -620,6 +727,7 @@ func dnp3ExerciseApp(t *testing.T, a *DNP3Application) {
 	for hi := range a.Objects {
 		h := &a.Objects[hi]
 		_, _ = a.CTO(hi)
+		_ = h.String()
 
 		n := len(h.Objects)
 		if h.BitsPerObject != 0 {
@@ -651,6 +759,7 @@ func FuzzDNP3Values(f *testing.F) {
 		_ = d.DecodeFromBytes(data, gopacket.NilDecodeFeedback)
 		if d.Application != nil {
 			dnp3ExerciseApp(t, d.Application)
+			dnp3CheckString(t, d.Application.String(), len(data))
 		}
 
 		// As one object: group, variation, value bytes.
@@ -663,5 +772,8 @@ func FuzzDNP3Values(f *testing.F) {
 			t.Fatal("nil value without error")
 		}
 		dnp3Exercise(nil, 0, v)
+		if v != nil {
+			dnp3CheckString(t, fmt.Sprint(v), len(data))
+		}
 	})
 }

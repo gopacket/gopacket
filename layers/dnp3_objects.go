@@ -96,9 +96,9 @@ const (
 	DNP3FlagLocalForced   DNP3Flag = 0x10
 	DNP3FlagChatterFilter DNP3Flag = 0x20 // binary and double-bit inputs
 	DNP3FlagRollover      DNP3Flag = 0x20 // counters, obsolete
-	DNP3FlagOverRange     DNP3Flag = 0x20 // analog inputs
+	DNP3FlagOverRange     DNP3Flag = 0x20 // analog inputs and outputs
 	DNP3FlagDiscontinuity DNP3Flag = 0x40 // counters
-	DNP3FlagReferenceErr  DNP3Flag = 0x40 // analog inputs
+	DNP3FlagReferenceErr  DNP3Flag = 0x40 // analog inputs and outputs
 	DNP3FlagState         DNP3Flag = 0x80 // binary inputs and outputs
 )
 
@@ -131,7 +131,7 @@ var dnp3FamilyFlags = map[DNP3FlagFamily][]dnp3FlagName{
 	DNP3FlagsBinaryOutput: {{DNP3FlagState, "State"}},
 	DNP3FlagsCounter:      {{DNP3FlagRollover, "Rollover"}, {DNP3FlagDiscontinuity, "Discontinuity"}},
 	DNP3FlagsAnalogInput:  {{DNP3FlagOverRange, "OverRange"}, {DNP3FlagReferenceErr, "ReferenceErr"}},
-	DNP3FlagsAnalogOutput: nil,
+	DNP3FlagsAnalogOutput: {{DNP3FlagOverRange, "OverRange"}, {DNP3FlagReferenceErr, "ReferenceErr"}},
 }
 
 // defined returns the bits the family of f gives a name: none without a
@@ -1424,23 +1424,30 @@ func (a *DNP3Application) CTO(h int) (time.Time, error) {
 	}
 
 	for j := h - 1; j >= 0; j-- {
-		cto := &a.Objects[j]
-		if cto.Group != DNP3GroupCTO || len(cto.Objects) == 0 {
-			continue
+		if cto := &a.Objects[j]; cto.holdsCTO() {
+			return cto.ctoTime()
 		}
-
-		v, err := cto.Value(len(cto.Objects) - 1)
-		if err != nil {
-			return time.Time{}, err
-		}
-
-		td, ok := v.(DNP3TimeDate)
-		if !ok {
-			return time.Time{}, ErrDNP3UnknownValue
-		}
-		return td.Time, nil
 	}
 	return time.Time{}, ErrDNP3NoCTO
+}
+
+// holdsCTO reports whether h is a g51 header with at least one object.
+func (h *DNP3ObjectHeader) holdsCTO() bool {
+	return h.Group == DNP3GroupCTO && len(h.Objects) > 0
+}
+
+// ctoTime returns the time of the last object of a g51 header.
+func (h *DNP3ObjectHeader) ctoTime() (time.Time, error) {
+	v, err := h.Value(len(h.Objects) - 1)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	td, ok := v.(DNP3TimeDate)
+	if !ok {
+		return time.Time{}, ErrDNP3UnknownValue
+	}
+	return td.Time, nil
 }
 
 // ResolveTime returns the absolute time of t, a timestamp of an object
