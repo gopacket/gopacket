@@ -69,7 +69,7 @@ type timeval C.struct_timeval
 type pcapPkthdr C.struct_pcap_pkthdr
 type pcapTPtr uintptr
 type pcapBpfInstruction C.struct_bpf_insn
-type pcapBpfProgram C.struct_bpf_program
+type pcapBpfProgramABI C.struct_bpf_program
 type pcapStats C.struct_pcap_stat
 type pcapCint C.int
 type pcapIf C.struct_pcap_if

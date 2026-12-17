@@ -105,6 +105,7 @@ func TestPcapFileRead(t *testing.T) {
 			for packet := range packetSource.Packets() {
 				packets = append(packets, packet)
 			}
+			handle.Close()
 		}
 		if len(packets) != file.num {
 			t.Fatal("Incorrect number of packets, want", file.num, "got", len(packets))

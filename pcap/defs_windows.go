@@ -47,7 +47,7 @@ type pcapBpfInstruction struct {
 	Jf   uint8
 	K    uint32
 }
-type pcapBpfProgram struct {
+type pcapBpfProgramABI struct {
 	Len   uint32
 	Insns *pcapBpfInstruction
 }
