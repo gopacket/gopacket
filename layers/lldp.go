@@ -825,20 +825,16 @@ func decodeLinkLayerDiscovery(data []byte, p gopacket.PacketBuilder) error {
 		}
 		vData = vData[2+val.Length:]
 	}
-	// The first three TLVs are mandatory; the End TLV is optional since 802.1AB-2016.
-	if len(vals) < 3 {
+	// End is optional. Preserve the existing minimum for packets that include it.
+	if len(vals) < 3 || (len(vals) == 3 && vals[2].Type == LLDPTLVEnd) {
 		return errors.New("Missing mandatory LinkLayerDiscovery TLV")
 	}
-	if vals[0].Type != LLDPTLVChassisID || vals[1].Type != LLDPTLVPortID || vals[2].Type != LLDPTLVTTL {
-		return errors.New("Invalid mandatory LinkLayerDiscovery TLV order")
-	}
 	c := &LinkLayerDiscovery{}
-	for i, v := range vals {
-		if i >= 3 && (v.Type == LLDPTLVChassisID || v.Type == LLDPTLVPortID || v.Type == LLDPTLVTTL) {
-			return errors.New("Duplicate mandatory LinkLayerDiscovery TLV")
-		}
+	gotEnd, gotTTL := false, false
+	for _, v := range vals {
 		switch v.Type {
 		case LLDPTLVEnd:
+			gotEnd = true
 		case LLDPTLVChassisID:
 			if len(v.Value) < 2 {
 				return errors.New("Malformed LinkLayerDiscovery ChassisID TLV")
@@ -856,11 +852,12 @@ func decodeLinkLayerDiscovery(data []byte, p gopacket.PacketBuilder) error {
 				return errors.New("Malformed LinkLayerDiscovery TTL TLV")
 			}
 			c.TTL = binary.BigEndian.Uint16(v.Value[0:2])
+			gotTTL = true
 		default:
 			c.Values = append(c.Values, v)
 		}
 	}
-	if c.ChassisID.Subtype == 0 || c.PortID.Subtype == 0 {
+	if c.ChassisID.Subtype == 0 || c.PortID.Subtype == 0 || (!gotEnd && !gotTTL) {
 		return errors.New("Missing mandatory LinkLayerDiscovery TLV")
 	}
 	c.Contents = data

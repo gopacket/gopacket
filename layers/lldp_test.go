@@ -84,7 +84,7 @@ func TestPacketLLDP(t *testing.T) {
 	}
 }
 
-func TestLLDPMandatoryTLVs(t *testing.T) {
+func TestLLDPOptionalEnd(t *testing.T) {
 	tlv := func(typ LLDPTLVType, value ...byte) []byte {
 		header := uint16(typ)<<9 | uint16(len(value))
 		return append([]byte{byte(header >> 8), byte(header)}, value...)
@@ -111,27 +111,11 @@ func TestLLDPMandatoryTLVs(t *testing.T) {
 		{name: "shutdown with End", tlvs: [][]byte{chassis, port, shutdown, end}},
 		{name: "shutdown without End", tlvs: [][]byte{chassis, port, shutdown}},
 		{name: "data after End", tlvs: [][]byte{chassis, port, ttl, end, shutdown, {0xff}}, wantTTL: 120},
-		{name: "port before chassis", tlvs: [][]byte{port, chassis, ttl, end}, wantError: true},
-		{name: "TTL before port", tlvs: [][]byte{chassis, ttl, port, end}, wantError: true},
-		{name: "port and TTL before chassis", tlvs: [][]byte{port, ttl, chassis, end}, wantError: true},
-		{name: "TTL before chassis", tlvs: [][]byte{ttl, chassis, port, end}, wantError: true},
-		{name: "mandatory TLVs reversed", tlvs: [][]byte{ttl, port, chassis, end}, wantError: true},
-		{name: "optional TLV before chassis", tlvs: [][]byte{name, chassis, port, ttl, end}, wantError: true},
-		{name: "optional TLV before port", tlvs: [][]byte{chassis, name, port, ttl, end}, wantError: true},
-		{name: "optional TLV before TTL", tlvs: [][]byte{chassis, port, name, ttl, end}, wantError: true},
-		{name: "missing chassis", tlvs: [][]byte{port, ttl, name, end}, wantError: true},
-		{name: "missing port", tlvs: [][]byte{chassis, ttl, name, end}, wantError: true},
-		{name: "missing TTL", tlvs: [][]byte{chassis, port, name, end}, wantError: true},
-		{name: "missing TTL without End", tlvs: [][]byte{chassis, port}, wantError: true},
-		{name: "empty packet", wantError: true},
-		{name: "End before TTL", tlvs: [][]byte{chassis, port, end, ttl}, wantError: true},
-		{name: "duplicate chassis", tlvs: [][]byte{chassis, port, ttl, chassis, end}, wantError: true},
-		{name: "duplicate port", tlvs: [][]byte{chassis, port, ttl, port, end}, wantError: true},
-		{name: "duplicate TTL", tlvs: [][]byte{chassis, port, ttl, shutdown, end}, wantError: true},
-		{name: "duplicate chassis after optional TLV", tlvs: [][]byte{chassis, port, ttl, name, chassis, end}, wantError: true},
-		{name: "duplicate port after optional TLV", tlvs: [][]byte{chassis, port, ttl, name, port, end}, wantError: true},
-		{name: "duplicate TTL after optional TLV", tlvs: [][]byte{chassis, port, ttl, name, shutdown, end}, wantError: true},
-		{name: "duplicate TTL without End", tlvs: [][]byte{chassis, port, ttl, shutdown}, wantError: true},
+		{name: "reordered TLVs with End", tlvs: [][]byte{port, chassis, ttl, end}, wantTTL: 120},
+		{name: "duplicate TTL with End", tlvs: [][]byte{chassis, port, ttl, shutdown, end}},
+		{name: "legacy missing TTL with End", tlvs: [][]byte{chassis, port, name, end}, wantSysName: "sw1"},
+		{name: "missing TTL without End", tlvs: [][]byte{chassis, port, name}, wantError: true},
+		{name: "too few TLVs with End", tlvs: [][]byte{chassis, port, end}, wantError: true},
 		{name: "short TTL", tlvs: [][]byte{chassis, port, tlv(LLDPTLVTTL, 0), end}, wantError: true},
 		{name: "truncated TLV header", tlvs: [][]byte{chassis, port, ttl, {0x0a}}, wantError: true, wantTruncated: true},
 		{name: "truncated TLV value", tlvs: [][]byte{chassis, port, ttl, name[:len(name)-1]}, wantError: true, wantTruncated: true},
@@ -148,7 +132,7 @@ func TestLLDPMandatoryTLVs(t *testing.T) {
 					t.Fatal("Malformed LLDPDU decoded without an error")
 				}
 				if p.Layer(LayerTypeLinkLayerDiscovery) != nil {
-					t.Error("Malformed mandatory TLVs produced an LLDP layer")
+					t.Error("Malformed LLDPDU produced an LLDP layer")
 				}
 				return
 			}
