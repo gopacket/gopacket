@@ -88,8 +88,6 @@ func ngRunFileReadTest(test ngFileReadTest, be string, zerocopy bool, t *testing
 			currentInterface.TimestampResolution = 6
 		}
 		// clear private values
-		intf.scaleDown = 0
-		intf.scaleUp = 0
 		intf.secondMask = 0
 
 		if !reflect.DeepEqual(intf, currentInterface) {
@@ -1840,6 +1838,74 @@ func TestNgFileReadBEZero(t *testing.T) {
 func TestNgFileReadLEZero(t *testing.T) {
 	for _, test := range tests {
 		ngRunFileReadTest(test, "le", true, t)
+	}
+}
+
+func TestNgTimestampResolution(t *testing.T) {
+	tests := []struct {
+		name       string
+		resolution NgResolution
+		timestamp  time.Time
+	}{
+		// 2^-30 seconds
+		{"test903", 0x9e, time.Unix(1519128000, 750000000).UTC()},
+		// one second
+		{"test904", 0, time.Unix(1519128000, 0).UTC()},
+	}
+	for _, test := range tests {
+		for _, be := range []string{"le", "be"} {
+			data, err := os.ReadFile(filepath.Join("tests", be, test.name+".pcapng"))
+			if err != nil {
+				t.Fatalf("read file failed: %+v", err)
+			}
+			r, err := NewNgReader(bytes.NewReader(data), DefaultNgReaderOptions)
+			if err != nil {
+				t.Fatalf("init reader failed: %+v", err)
+			}
+			_, ci, err := r.ReadPacketData()
+			if err != nil {
+				t.Fatalf("read packet failed: %+v", err)
+			}
+			intf, err := r.Interface(0)
+			if err != nil {
+				t.Fatalf("get interface failed: %+v", err)
+			}
+			if intf.TimestampResolution != test.resolution {
+				t.Errorf("%s/%s: resolution = %#x, want %#x", be, test.name, intf.TimestampResolution, test.resolution)
+			}
+			if !ci.Timestamp.Equal(test.timestamp) {
+				t.Errorf("%s/%s: timestamp = %v, want %v", be, test.name, ci.Timestamp, test.timestamp)
+			}
+		}
+	}
+}
+
+// Tests timestamps whose fraction of a second, times 1e9, does not fit in 64
+// bits.
+func TestNgTimestampFractionOver64Bits(t *testing.T) {
+	for _, test := range []struct {
+		tsresol uint8
+		want    time.Time
+	}{
+		{0x80 | 63, time.Unix(1, 999999999).UTC()}, // 2^-63
+		{19, time.Unix(1, 844674407).UTC()},        // 10^-19
+	} {
+		// SHB, IDB with if_tsresol, and an EPB at timestamp 2^64-1 with no data
+		file := ngMustDecode("0a0d0d0a1c0000004d3c2b1a01000000ffffffffffffffff1c000000" +
+			"0100000020000000010000000000000009000100000000000000000020000000" +
+			"060000002000000000000000ffffffffffffffff000000000000000020000000")
+		file[48] = test.tsresol
+		r, err := NewNgReader(bytes.NewReader(file), DefaultNgReaderOptions)
+		if err != nil {
+			t.Fatalf("tsresol %#02x: init reader failed: %v", test.tsresol, err)
+		}
+		_, ci, err := r.ReadPacketData()
+		if err != nil {
+			t.Fatalf("tsresol %#02x: read packet failed: %v", test.tsresol, err)
+		}
+		if !ci.Timestamp.Equal(test.want) {
+			t.Errorf("tsresol %#02x: timestamp = %v, want %v", test.tsresol, ci.Timestamp, test.want)
+		}
 	}
 }
 
