@@ -1005,9 +1005,21 @@ func (m *Dot11HTControlMFB) NoFeedBackPresent() bool {
 	return m.VHTMCS == 15 && m.NumSTS == 7
 }
 
+// DecodeDot11WithoutFCS decodes raw 802.11 frames captured without a frame
+// check sequence. Use it as the decoder for gopacket.NewPacket or
+// gopacket.NewPacketSource when the capture omits the FCS. Dot11.Checksum
+// remains zero. Dot11.ChecksumValid applies only when an FCS is present.
+var DecodeDot11WithoutFCS = gopacket.DecodeFunc(func(data []byte, p gopacket.PacketBuilder) error {
+	return decodeDot11Frame(data, p, false)
+})
+
 func decodeDot11(data []byte, p gopacket.PacketBuilder) error {
+	return decodeDot11Frame(data, p, true)
+}
+
+func decodeDot11Frame(data []byte, p gopacket.PacketBuilder, hasFCS bool) error {
 	d := &Dot11{}
-	err := d.DecodeFromBytes(data, p)
+	err := d.decodeFromBytes(data, p, hasFCS)
 	if err != nil {
 		return err
 	}
@@ -1053,6 +1065,10 @@ var dataDecodeMap = map[Dot11Type]func() gopacket.DecodingLayer{
 }
 
 func (m *Dot11) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+	return m.decodeFromBytes(data, df, true)
+}
+
+func (m *Dot11) decodeFromBytes(data []byte, df gopacket.DecodeFeedback, hasFCS bool) error {
 	// start from a clean layer: DecodingLayerParser reuses one per packet
 	*m = Dot11{}
 
@@ -1194,14 +1210,18 @@ func (m *Dot11) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 		offset += 4
 	}
 
-	if len(data) < offset+4 {
-		df.SetTruncated()
-		return fmt.Errorf("Dot11 length %v too short, %v required", len(data), offset+4)
+	payloadEnd := len(data)
+	if hasFCS {
+		if len(data) < offset+4 {
+			df.SetTruncated()
+			return fmt.Errorf("Dot11 length %v too short, %v required", len(data), offset+4)
+		}
+		payloadEnd -= 4
 	}
 
 	m.BaseLayer = BaseLayer{
 		Contents: data[0:offset],
-		Payload:  data[offset : len(data)-4],
+		Payload:  data[offset:payloadEnd],
 	}
 
 	if mainType == Dot11TypeData {
@@ -1217,12 +1237,14 @@ func (m *Dot11) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 		m.DataLayer = l.(gopacket.Layer)
 	}
 
-	m.Checksum = binary.LittleEndian.Uint32(data[len(data)-4 : len(data)])
+	if hasFCS {
+		m.Checksum = binary.LittleEndian.Uint32(data[payloadEnd:])
+	}
 	return nil
 }
 
+// ChecksumValid checks the FCS of a control or management frame that carries it.
 func (m *Dot11) ChecksumValid() bool {
-	// only for CTRL and MGMT frames
 	h := crc32.NewIEEE()
 	h.Write(m.Contents)
 	h.Write(m.Payload)

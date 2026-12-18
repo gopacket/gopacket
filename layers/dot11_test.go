@@ -8,7 +8,9 @@ package layers
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"net"
 	"reflect"
 	"testing"
@@ -988,5 +990,43 @@ func TestDot11InformationElementAfterShortElement(t *testing.T) {
 	ie := &Dot11InformationElement{}
 	if err := ie.DecodeFromBytes([]byte{0xdd, 0x05, 0x00, 0x50, 0xf2}, gopacket.NilDecodeFeedback); err == nil {
 		t.Error("truncated vendor element decoded without error")
+	}
+}
+
+func TestDecodeDot11WithoutFCS(t *testing.T) {
+	frame := make([]byte, 24)
+	frame[0] = 0x08                                              // 802.11 data frame
+	frame = append(frame, 0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e) // LLC and SNAP
+	frame = append(frame, 1, 3, 0, 95)                           // EAPOL-Key header
+	body := make([]byte, 95)
+	body[0] = byte(EAPOLKeyDescriptorTypeDot11)
+	frame = append(frame, body...)
+
+	checksum := crc32.ChecksumIEEE(frame)
+	frameWithFCS := binary.LittleEndian.AppendUint32(frame[:len(frame):len(frame)], checksum)
+
+	for _, test := range []struct {
+		name     string
+		frame    []byte
+		decoder  gopacket.Decoder
+		checksum uint32
+	}{
+		{"without FCS", frame, DecodeDot11WithoutFCS, 0},
+		{"with FCS", frameWithFCS, LinkTypeIEEE802_11, checksum},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			packet := gopacket.NewPacket(test.frame, test.decoder, gopacket.Default)
+			if failure := packet.ErrorLayer(); failure != nil {
+				t.Fatal(failure.Error())
+			}
+			key, ok := packet.Layer(LayerTypeEAPOLKey).(*EAPOLKey)
+			if !ok || !bytes.Equal(key.LayerContents(), body) {
+				t.Fatalf("EAPOL-Key did not retain the full body: %v", key)
+			}
+			dot11 := packet.Layer(LayerTypeDot11).(*Dot11)
+			if dot11.Checksum != test.checksum {
+				t.Errorf("checksum = %#08x, want %#08x", dot11.Checksum, test.checksum)
+			}
+		})
 	}
 }
