@@ -13,6 +13,7 @@ package pcap
 import (
 	"errors"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -371,12 +372,17 @@ func (b *BPF) pcapOfflineFilter(ci gopacket.CaptureInfo, data []byte) bool {
 	// unsafe.SliceData rather than &data[0]: data may be empty (a record with
 	// caplen 0), which libpcap handles but indexing would panic on.
 	dataptr := (*C.u_char)(unsafe.SliceData(data))
-	return C.pcap_offline_filter_escaping((*C.struct_bpf_program)(&b.bpf.bpf),
+	matched := C.pcap_offline_filter_escaping((*C.struct_bpf_program)(&b.bpf.bpf),
 		C.gopacket_time_secs_t(ci.Timestamp.Unix()),
 		C.gopacket_time_usecs_t(ci.Timestamp.Nanosecond()/1000),
 		C.bpf_u_int32(len(data)), // Trust actual length over ci.Length.
 		C.bpf_u_int32(ci.Length),
 		C.uintptr_t(uintptr(unsafe.Pointer(dataptr)))) != 0
+
+	// The call keeps only the bpfFilter alive, not b. Keep b alive too, so its
+	// finalizer cannot free the instructions while libpcap still runs them.
+	runtime.KeepAlive(b)
+	return matched
 }
 
 func (p *Handle) pcapSetfilter(bpf pcapBpfProgram) error {
