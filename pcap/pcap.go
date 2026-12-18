@@ -44,8 +44,9 @@ const bpfInstructionBufferSize = 8 * MaxBpfInstructions
 //
 // Handles are already pcap_activate'd
 type Handle struct {
-	// stop is set to a non-zero value by Handle.Close to signal to
-	// getNextBufPtrLocked to stop trying to read packets
+	// stop is set to a non-zero value by Handle.Close, and by a read error
+	// on a capture file, to signal to getNextBufPtrLocked to stop trying
+	// to read packets
 	// This must be the first entry to ensure alignment for sync.atomic
 	stop uint64
 	// cptr is the handle for the actual pcap C object.
@@ -55,6 +56,7 @@ type Handle struct {
 	deviceIndex    int
 	mu             sync.Mutex
 	closeMu        sync.Mutex
+	live           bool // only activated live captures can need a breakloop wakeup
 	nanoSecsFactor int64
 
 	// Since pointers to these objects are passed into a C function, if
@@ -107,7 +109,6 @@ type bpfFilter struct {
 type BPF struct {
 	orig string
 	bpf  *bpfFilter
-	hdr  pcapPkthdr // allocate on the heap to enable optimizations
 }
 
 // BPFInstruction is a byte encoded structure holding a BPF instruction
@@ -153,6 +154,7 @@ func OpenLive(device string, snaplen int32, promisc bool, timeout time.Duration)
 		return nil, err
 	}
 	p.timeout = timeout
+	p.live = true
 	p.device = device
 
 	ifc, err := net.InterfaceByName(device)
@@ -339,6 +341,15 @@ func (p *Handle) getNextBufPtrLocked(ci *gopacket.CaptureInfo) error {
 			// wait for packet before trying again
 			p.waitForPacket()
 			waited = true
+		case NextErrorReadError:
+			// A read error on a capture file is final for libpcap, which
+			// leaves the reader in an undefined state: reading on returns
+			// garbage or divides by zero. Report it once, then io.EOF, as
+			// for the end of the file. Live captures may recover.
+			if len(p.device) == 0 {
+				atomic.StoreUint64(&p.stop, 1)
+			}
+			return result
 		default:
 			return result
 		}
@@ -385,6 +396,15 @@ func (p *Handle) Close() {
 	}
 
 	atomic.StoreUint64(&p.stop, 1)
+
+	// Wake a reader blocked in pcap_next_ex (BlockForever), otherwise the
+	// lock below waits for the next packet, which may never come. libpcap
+	// allows calling this from another thread.
+	// Dead handles can have no breakloop callback (macOS libpcap 1.10.1).
+	// Offline readers do not need a live-capture wakeup either.
+	if p.live {
+		p.pcapBreakloop()
+	}
 
 	// wait for packet reader to stop
 	p.mu.Lock()
@@ -774,6 +794,7 @@ func (p *InactiveHandle) Activate() (*Handle, error) {
 		return nil, err
 	}
 	handle.timeout = p.timeout
+	handle.live = true
 	if p.timeout > 0 {
 		if err := handle.setNonBlocking(); err != nil {
 			handle.pcapClose()

@@ -16,6 +16,9 @@ type decryptionSecret struct {
 
 // readDecryptionSecrets parses an encryption secrets section from the given
 func (r *NgReader) readDecryptionSecretsBlock() error {
+	if err := r.checkBlock(8); err != nil {
+		return err
+	}
 	if _, err := r.readBytes(r.buf[:8]); err != nil {
 		return fmt.Errorf("could not read DecryptionSecret Header block length: %v", err)
 	}
@@ -24,13 +27,21 @@ func (r *NgReader) readDecryptionSecretsBlock() error {
 	var decryptionSecretsBlock = &pcapngDecryptionSecretsBlock{}
 	decryptionSecretsBlock.secretsType = r.getUint32(r.buf[0:4])
 	decryptionSecretsBlock.secretsLength = r.getUint32(r.buf[4:8])
-	var payload = make([]byte, decryptionSecretsBlock.secretsLength)
-	if _, err := r.readBytes(payload); err != nil {
+	if err := r.checkBlock(uint64(decryptionSecretsBlock.secretsLength)); err != nil {
+		return err
+	}
+	payload, err := r.readLarge(int(decryptionSecretsBlock.secretsLength))
+	if err != nil {
 		return fmt.Errorf("could not read %d bytes from DecryptionSecret payload: %v", decryptionSecretsBlock.secretsLength, err)
 	}
 	r.currentBlock.length -= uint32(len(payload))
 
-	// save decryption secrets
+	// save decryption secrets, as long as the section has room for them
+	size := ngSecretSize + len(payload)
+	if r.secretBytes+size > ngMaxSecretBytes {
+		return nil
+	}
+	r.secretBytes += size
 	var decryptSecret decryptionSecret
 	decryptSecret.blockInfo = *decryptionSecretsBlock
 	decryptSecret.payload = payload

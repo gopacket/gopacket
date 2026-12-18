@@ -103,14 +103,13 @@ func bytePtrToString(r uintptr) string {
 }
 
 var wpcapHandle windows.Handle
-var msvcrtHandle syscall.Handle
 var (
-	callocPtr,
 	pcapStrerrorPtr,
 	pcapStatustostrPtr,
 	pcapOpenLivePtr,
 	pcapOpenOfflinePtr,
 	pcapClosePtr,
+	pcapBreakloopPtr,
 	pcapGeterrPtr,
 	pcapStatsPtr,
 	pcapCompilePtr,
@@ -189,20 +188,12 @@ func LoadWinPCAP() error {
 		}
 	}
 	initLoadedDllPath(kernel32)
-	msvcrtHandle, err = syscall.LoadLibrary("msvcrt.dll")
-	if err != nil {
-		return fmt.Errorf("couldn't load msvcrt.dll")
-	}
-	callocPtr, err = syscall.GetProcAddress(msvcrtHandle, "calloc")
-	if err != nil {
-		return fmt.Errorf("couldn't get calloc function")
-	}
-
 	pcapStrerrorPtr = mustLoad("pcap_strerror")
 	pcapStatustostrPtr = mightLoad("pcap_statustostr") // not available on winpcap
 	pcapOpenLivePtr = mustLoad("pcap_open_live")
 	pcapOpenOfflinePtr = mustLoad("pcap_open_offline")
 	pcapClosePtr = mustLoad("pcap_close")
+	pcapBreakloopPtr = mightLoad("pcap_breakloop")
 	pcapGeterrPtr = mustLoad("pcap_geterr")
 	pcapStatsPtr = mustLoad("pcap_stats")
 	pcapCompilePtr = mustLoad("pcap_compile")
@@ -351,6 +342,13 @@ func (p *Handle) pcapClose() {
 	p.cptr = 0
 }
 
+func (p *Handle) pcapBreakloop() {
+	if pcapBreakloopPtr == 0 {
+		return
+	}
+	_, _, _ = syscall.Syscall(pcapBreakloopPtr, 1, uintptr(p.cptr), 0, 0)
+}
+
 func (p *Handle) pcapGeterr() error {
 	ret, _, _ := syscall.Syscall(pcapGeterrPtr, 1, uintptr(p.cptr), 0, 0)
 	return errors.New(bytePtrToString(ret))
@@ -372,6 +370,11 @@ func (p *Handle) pcapStats() (*Stats, error) {
 // for libpcap < 1.8 pcap_compile is NOT thread-safe, so protect it.
 var pcapCompileMu sync.Mutex
 
+type pcapBpfProgram struct {
+	abi     pcapBpfProgramABI
+	goOwned bool
+}
+
 func (p *Handle) pcapCompile(expr string, maskp uint32) (pcapBpfProgram, error) {
 	var bpf pcapBpfProgram
 	cexpr, err := syscall.BytePtrFromString(expr)
@@ -380,7 +383,7 @@ func (p *Handle) pcapCompile(expr string, maskp uint32) (pcapBpfProgram, error) 
 	}
 	pcapCompileMu.Lock()
 	defer pcapCompileMu.Unlock()
-	res, _, _ := syscall.Syscall6(pcapCompilePtr, 5, uintptr(p.cptr), uintptr(unsafe.Pointer(&bpf)), uintptr(unsafe.Pointer(cexpr)), uintptr(1), uintptr(maskp), 0)
+	res, _, _ := syscall.Syscall6(pcapCompilePtr, 5, uintptr(p.cptr), uintptr(unsafe.Pointer(&bpf.abi)), uintptr(unsafe.Pointer(cexpr)), uintptr(1), uintptr(maskp), 0)
 	if pcapCint(res) < 0 {
 		return bpf, p.pcapGeterr()
 	}
@@ -388,11 +391,13 @@ func (p *Handle) pcapCompile(expr string, maskp uint32) (pcapBpfProgram, error) 
 }
 
 func (p pcapBpfProgram) free() {
-	_, _, _ = syscall.Syscall(pcapFreecodePtr, 1, uintptr(unsafe.Pointer(&p)), 0, 0)
+	if !p.goOwned && p.abi.Insns != nil {
+		_, _, _ = syscall.Syscall(pcapFreecodePtr, 1, uintptr(unsafe.Pointer(&p.abi)), 0, 0)
+	}
 }
 
 func (p pcapBpfProgram) toBPFInstruction() []BPFInstruction {
-	bpfInsn := (*[bpfInstructionBufferSize]pcapBpfInstruction)(unsafe.Pointer(p.Insns))[0:p.Len:p.Len]
+	bpfInsn := (*[bpfInstructionBufferSize]pcapBpfInstruction)(unsafe.Pointer(p.abi.Insns))[0:p.abi.Len:p.abi.Len]
 	bpfInstruction := make([]BPFInstruction, len(bpfInsn), len(bpfInsn))
 
 	for i, v := range bpfInsn {
@@ -405,20 +410,18 @@ func (p pcapBpfProgram) toBPFInstruction() []BPFInstruction {
 }
 
 func pcapBpfProgramFromInstructions(bpfInstructions []BPFInstruction) pcapBpfProgram {
-	var bpf pcapBpfProgram
-	bpf.Len = uint32(len(bpfInstructions))
-	cbpfInsns, _, _ := syscall.Syscall(callocPtr, 2, uintptr(len(bpfInstructions)), uintptr(unsafe.Sizeof(bpfInstructions[0])), 0)
-	gbpfInsns := (*[bpfInstructionBufferSize]pcapBpfInstruction)(unsafe.Pointer(cbpfInsns))
-
-	for i, v := range bpfInstructions {
-		gbpfInsns[i].Code = v.Code
-		gbpfInsns[i].Jt = v.Jt
-		gbpfInsns[i].Jf = v.Jf
-		gbpfInsns[i].K = v.K
+	insns := make([]pcapBpfInstruction, len(bpfInstructions))
+	for i, insn := range bpfInstructions {
+		insns[i] = pcapBpfInstruction(insn)
 	}
 
-	bpf.Insns = (*pcapBpfInstruction)(unsafe.Pointer(cbpfInsns))
-	return bpf
+	return pcapBpfProgram{
+		abi: pcapBpfProgramABI{
+			Len:   uint32(len(insns)),
+			Insns: unsafe.SliceData(insns),
+		},
+		goOwned: true,
+	}
 }
 
 func pcapLookupnet(device string) (netp, maskp uint32, err error) {
@@ -445,12 +448,17 @@ func (b *BPF) pcapOfflineFilter(ci gopacket.CaptureInfo, data []byte) bool {
 	hdr.Ts.Usec = int32(ci.Timestamp.Nanosecond() / 1000)
 	hdr.Caplen = uint32(len(data)) // Trust actual length over ci.Length.
 	hdr.Len = uint32(ci.Length)
-	e, _, _ := syscall.Syscall(pcapOfflineFilterPtr, 3, uintptr(unsafe.Pointer(&b.bpf.bpf)), uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0])))
+	e, _, _ := syscall.Syscall(pcapOfflineFilterPtr, 3, uintptr(unsafe.Pointer(&b.bpf.bpf.abi)), uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(unsafe.SliceData(data))))
+	// The native call evaluates the program synchronously. Keep b alive so
+	// its finalizer cannot free a libpcap-allocated program during the call.
+	runtime.KeepAlive(b)
 	return e != 0
 }
 
 func (p *Handle) pcapSetfilter(bpf pcapBpfProgram) error {
-	e, _, _ := syscall.Syscall(pcapSetfilterPtr, 2, uintptr(p.cptr), uintptr(unsafe.Pointer(&bpf)), 0)
+	// The installed filter uses its own copy of the instructions.
+	e, _, _ := syscall.Syscall(pcapSetfilterPtr, 2, uintptr(p.cptr), uintptr(unsafe.Pointer(&bpf.abi)), 0)
+	runtime.KeepAlive(bpf)
 	if pcapCint(e) < 0 {
 		return p.pcapGeterr()
 	}
@@ -655,7 +663,7 @@ func pcapFindAllDevs() (pcapDevices, error) {
 }
 
 func (p *Handle) pcapSendpacket(data []byte) error {
-	ret, _, _ := syscall.Syscall(pcapSendpacketPtr, 3, uintptr(p.cptr), uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+	ret, _, _ := syscall.Syscall(pcapSendpacketPtr, 3, uintptr(p.cptr), uintptr(unsafe.Pointer(unsafe.SliceData(data))), uintptr(len(data)))
 	if pcapCint(ret) < 0 {
 		return p.pcapGeterr()
 	}

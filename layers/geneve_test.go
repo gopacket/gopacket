@@ -378,3 +378,68 @@ func TestIsomorphicPacketGeneveFixLengths(t *testing.T) {
 func TestGeneveAsDecodingLayer(t *testing.T) {
 	_ = gopacket.NewDecodingLayerParser(LayerTypeGeneve, &Geneve{})
 }
+
+// TestGeneveLargeOptions decodes a header whose options total more than 247
+// bytes, so that the end of the options sits past byte offset 255. The
+// options are valid (Opt Len can be up to 63, i.e. 252 bytes), so decoding
+// must place the Contents/Payload boundary at the true end of the options
+// rather than at a wrapped offset.
+func TestGeneveLargeOptions(t *testing.T) {
+	// Option A: 124 data bytes (Length field 31 -> 31*4+4 = 128 total).
+	// Option B: 120 data bytes (Length field 30 -> 30*4+4 = 124 total).
+	// Options total 128 + 124 = 252 bytes, so the options end at byte 260.
+	optA := make([]byte, 128)
+	optA[2] = 0x80      // Type
+	optA[3] = 31 & 0x1f // Flags 0, Length 31 (units of 4)
+	optB := make([]byte, 124)
+	optB[2] = 0x81      // Type
+	optB[3] = 30 & 0x1f // Flags 0, Length 30 (units of 4)
+	for i := 4; i < len(optA); i++ {
+		optA[i] = byte(i)
+	}
+	for i := 4; i < len(optB); i++ {
+		optB[i] = byte(i)
+	}
+
+	data := []byte{
+		63 & 0x3f,  // Version 0, Opt Len 63 (units of 4) => 252 bytes of options
+		0x00,       // flags
+		0x65, 0x58, // Protocol = TransparentEthernetBridging
+		0x00, 0x00, 0x0a, // VNI
+		0x00, // reserved
+	}
+	data = append(data, optA...)
+	data = append(data, optB...)
+	headerLen := len(data) // 8 + 252 = 260
+	inner := []byte{0xde, 0xad, 0xbe, 0xef}
+	data = append(data, inner...)
+
+	gn := &Geneve{}
+	if err := gn.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if len(gn.Options) != 2 {
+		t.Errorf("got %d options, want 2", len(gn.Options))
+	}
+	if len(gn.Contents) != headerLen {
+		t.Errorf("Contents length %d, want %d", len(gn.Contents), headerLen)
+	}
+	if !reflect.DeepEqual(gn.LayerPayload(), inner) {
+		t.Errorf("Payload = % x, want % x", gn.LayerPayload(), inner)
+	}
+}
+
+// TestGeneveVersion decodes an 8-byte header with each of the four Ver values
+// and expects Version to come back unchanged.
+func TestGeneveVersion(t *testing.T) {
+	for want := uint8(0); want < 4; want++ {
+		data := []byte{want << 6, 0x00, 0x65, 0x58, 0x00, 0x12, 0x34, 0x00}
+		gn := &Geneve{}
+		if err := gn.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+			t.Fatalf("version %d: %v", want, err)
+		}
+		if gn.Version != want {
+			t.Errorf("version %d decoded as %d", want, gn.Version)
+		}
+	}
+}

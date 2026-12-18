@@ -45,6 +45,9 @@ func (g *GTPv1U) LayerType() gopacket.LayerType { return LayerTypeGTPv1U }
 
 // DecodeFromBytes analyses a byte slice and attempts to decode it as a GTPv1U packet
 func (g *GTPv1U) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+	// start from a clean layer: DecodingLayerParser reuses one per packet
+	*g = GTPv1U{}
+
 	hLen := gtpMinimumSizeInBytes
 	dLen := len(data)
 	if dLen < hLen {
@@ -58,13 +61,14 @@ func (g *GTPv1U) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error 
 	g.ExtensionHeaderFlag = ((data[0] >> 2) & 0x01) == 1
 	g.MessageType = data[1]
 	g.MessageLength = binary.BigEndian.Uint16(data[2:4])
-	pLen := 8 + g.MessageLength
-	if uint16(dLen) < pLen {
+	pLen := 8 + int(g.MessageLength)
+	if dLen < pLen {
 		return fmt.Errorf("GTP packet too small: %d bytes", dLen)
 	}
 	//  Field used to multiplex different connections in the same GTP tunnel.
 	g.TEID = binary.BigEndian.Uint32(data[4:8])
-	cIndex := uint16(hLen)
+	// int, like dLen: a uint16 cursor wraps in a packet of 64 KiB or more.
+	cIndex := hLen
 	if g.SequenceNumberFlag || g.NPDUFlag || g.ExtensionHeaderFlag {
 		hLen += 4
 		cIndex += 4
@@ -78,16 +82,22 @@ func (g *GTPv1U) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error 
 			g.NPDU = data[10]
 		}
 		if g.ExtensionHeaderFlag {
-			extensionFlag := true
+			// E only says the Next Extension Header Type field is present; a
+			// value of 0 there means no extension header follows (TS 29.281
+			// 5.2.1), so the T-PDU starts right after the 12-byte header.
+			extensionFlag := data[cIndex-1] != 0
 			for extensionFlag {
+				if cIndex >= dLen {
+					return fmt.Errorf("GTP packet too small: %d bytes", dLen)
+				}
 				extensionType := uint8(data[cIndex-1])
 				extensionLength := uint(data[cIndex])
 				if extensionLength == 0 {
 					return fmt.Errorf("GTP packet with invalid extension header")
 				}
 				// extensionLength is in 4-octet units
-				lIndex := cIndex + (uint16(extensionLength) * 4)
-				if uint16(dLen) < lIndex {
+				lIndex := cIndex + int(extensionLength)*4
+				if dLen < lIndex {
 					return fmt.Errorf("GTP packet with small extension header: %d bytes", dLen)
 				}
 				content := data[cIndex+1 : lIndex-1]

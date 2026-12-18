@@ -14,6 +14,7 @@ import (
 	"net"
 	"reflect"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -405,6 +406,202 @@ func TestOverlap(t *testing.T) {
 	})
 }
 
+// A SYN on a half-connection that already saw its SYN is dropped by the
+// receiver (RFC 5961): its payload must not be assembled as data.
+func TestSynOnEstablished(t *testing.T) {
+	test(t, []testSequence{
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				SYN:       true,
+				Seq:       1000,
+				BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Start: true,
+					Bytes: []byte{1, 2, 3},
+				},
+			},
+		},
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				SYN:       true,
+				Seq:       1004,
+				BaseLayer: layers.BaseLayer{Payload: []byte{9, 9, 9}},
+			},
+			want: []Reassembly{},
+		},
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				Seq:       1004,
+				BaseLayer: layers.BaseLayer{Payload: []byte{4, 5}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Bytes: []byte{4, 5},
+				},
+			},
+		},
+	})
+}
+
+// A RST or FIN whose position lies before nextSeq is dropped by the receiver
+// as out of window: it must not end the stream.
+func TestEndBeforeNextSeq(t *testing.T) {
+	test(t, []testSequence{
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				SYN:       true,
+				Seq:       1000,
+				BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Start: true,
+					Bytes: []byte{1, 2, 3},
+				},
+			},
+		},
+		{
+			// a RST before nextSeq
+			in: layers.TCP{
+				SrcPort: 1,
+				DstPort: 2,
+				RST:     true,
+				Seq:     0,
+			},
+			want: []Reassembly{},
+		},
+		{
+			// a retransmitted FIN that ends before nextSeq
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				FIN:       true,
+				Seq:       1001,
+				BaseLayer: layers.BaseLayer{Payload: []byte{1, 2}},
+			},
+			want: []Reassembly{},
+		},
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				Seq:       1004,
+				BaseLayer: layers.BaseLayer{Payload: []byte{4, 5}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Bytes: []byte{4, 5},
+				},
+			},
+		},
+		{
+			// a FIN that reaches nextSeq still ends the stream
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				FIN:       true,
+				Seq:       1004,
+				BaseLayer: layers.BaseLayer{Payload: []byte{4, 5, 6}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					End:   true,
+					Bytes: []byte{6},
+				},
+			},
+		},
+	})
+}
+
+// A RST ahead of the expected sequence number is dropped by the receiver:
+// it must not be queued and end the stream at the next flush.
+func TestOutOfOrderRST(t *testing.T) {
+	fact := &testFactory{}
+	p := NewStreamPool(fact)
+	a := NewAssembler(p)
+	for i, test := range []testSequence{
+		{
+			in:   layers.TCP{SrcPort: 1, DstPort: 2, SYN: true, Seq: 1000, BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}}},
+			want: []Reassembly{{Start: true, Bytes: []byte{1, 2, 3}}},
+		},
+		{
+			in:   layers.TCP{SrcPort: 1, DstPort: 2, RST: true, Seq: 1010, BaseLayer: layers.BaseLayer{Payload: []byte{7}}},
+			want: []Reassembly{},
+		},
+		{
+			in:   layers.TCP{SrcPort: 1, DstPort: 2, Seq: 1004, BaseLayer: layers.BaseLayer{Payload: []byte{4, 5}}},
+			want: []Reassembly{{Bytes: []byte{4, 5}}},
+		},
+	} {
+		fact.reassembly = []Reassembly{}
+		test.in.SetInternalPortsForTesting()
+		a.Assemble(netFlow, &test.in)
+		if !reflect.DeepEqual(fact.reassembly, test.want) {
+			t.Fatalf("test %v:\nwant: %v\n got: %v\n", i, test.want, fact.reassembly)
+		}
+	}
+	fact.reassembly = []Reassembly{}
+	a.FlushAll()
+	if len(fact.reassembly) != 0 {
+		t.Fatalf("flush delivered the queued RST: %v", fact.reassembly)
+	}
+}
+
+// A FIN with no payload that arrives ahead of the data it ends must still
+// close the stream once that data is in.
+func TestFinAheadOfData(t *testing.T) {
+	test(t, []testSequence{
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				SYN:       true,
+				Seq:       1000,
+				BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Start: true,
+					Bytes: []byte{1, 2, 3},
+				},
+			},
+		},
+		{
+			in: layers.TCP{
+				SrcPort: 1,
+				DstPort: 2,
+				FIN:     true,
+				Seq:     1006,
+			},
+			want: []Reassembly{},
+		},
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				Seq:       1004,
+				BaseLayer: layers.BaseLayer{Payload: []byte{4, 5}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					End:   true,
+					Bytes: []byte{4, 5},
+				},
+			},
+		},
+	})
+}
+
 func TestBufferedOverlap1(t *testing.T) {
 	test(t, []testSequence{
 		{
@@ -681,6 +878,105 @@ func TestOverrun2(t *testing.T) {
 	})
 }
 
+func TestSequenceOverflow(t *testing.T) {
+	if want, got := 20, Sequence((1<<32)-10).Difference(Sequence(10)); want != got {
+		t.Errorf("overflow diff failure: got %d want %d", got, want)
+	}
+	if want, got := -20, Sequence(10).Difference(Sequence((1<<32)-10)); want != got {
+		t.Errorf("overflow diff failure: got %d want %d", got, want)
+	}
+}
+
+// Retransmission straddling the sequence wrap-around
+func TestOverrunRetransmission(t *testing.T) {
+	test(t, []testSequence{
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				SYN:       true,
+				Seq:       0xFFFFFFFD,
+				BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3, 4}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Start: true,
+					Bytes: []byte{1, 2, 3, 4},
+				},
+			},
+		},
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				Seq:       0xFFFFFFFE,
+				BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3, 4, 5, 6}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Bytes: []byte{5, 6},
+				},
+			},
+		},
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				Seq:       4,
+				BaseLayer: layers.BaseLayer{Payload: []byte{7, 8}},
+			},
+			want: []Reassembly{
+				Reassembly{
+					Bytes: []byte{7, 8},
+				},
+			},
+		},
+	})
+}
+
+// Queued full page ending right before the wrap-around, overlapped by a
+// segment ending one byte later
+func TestOverrunBufferedOverlap(t *testing.T) {
+	data := make([]byte, pageBytes)
+	test(t, []testSequence{
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				Seq:       0xFFFFFFFF - pageBytes,
+				BaseLayer: layers.BaseLayer{Payload: data},
+			},
+			want: []Reassembly{},
+		},
+		{
+			in: layers.TCP{
+				SrcPort:   1,
+				DstPort:   2,
+				Seq:       0xFFFFFFFF - pageBytes + 1,
+				BaseLayer: layers.BaseLayer{Payload: data},
+			},
+			want: []Reassembly{},
+		},
+		{
+			in: layers.TCP{
+				SrcPort: 1,
+				DstPort: 2,
+				SYN:     true,
+				Seq:     0xFFFFFFFF - pageBytes - 1,
+			},
+			want: []Reassembly{
+				Reassembly{
+					Start: true,
+					Bytes: data[:1],
+				},
+				Reassembly{
+					Bytes: data,
+				},
+			},
+		},
+	})
+}
+
 func TestCacheLargePacket(t *testing.T) {
 	data := make([]byte, pageBytes*3)
 	test(t, []testSequence{
@@ -876,7 +1172,7 @@ func TestFlush(t *testing.T) {
 			delay:          time.Millisecond * 50,
 			flushOlderThan: time.Millisecond * 99,
 		},
-		// a late RST packet
+		// a late FIN packet
 		{
 			seq: []testSequence{
 				{
@@ -893,22 +1189,12 @@ func TestFlush(t *testing.T) {
 					in: layers.TCP{
 						SrcPort:   1,
 						DstPort:   2,
-						RST:       true,
+						FIN:       true,
 						Seq:       1001,
 						BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}},
 					},
-					// gets queued just before the first packet
-					// and should close its half-connection (RST) during next flush
-					want: []Reassembly{},
-				},
-				{
-					// triggers flush/close
-					in: layers.TCP{
-						SrcPort:   1,
-						DstPort:   2,
-						Seq:       1010,
-						BaseLayer: layers.BaseLayer{Payload: []byte{10, 11, 12}},
-					},
+					// gets queued just before the first packet, which is old enough
+					// to be flushed: goes with it and closes its half-connection (FIN)
 					want: []Reassembly{
 						Reassembly{
 							Skip:  -1,
@@ -917,12 +1203,62 @@ func TestFlush(t *testing.T) {
 						},
 					},
 				},
+				{
+					// half-connection is closed
+					in: layers.TCP{
+						SrcPort:   1,
+						DstPort:   2,
+						Seq:       1010,
+						BaseLayer: layers.BaseLayer{Payload: []byte{10, 11, 12}},
+					},
+					want: []Reassembly{},
+				},
 			},
 			delay:          time.Millisecond * 40,
 			flushOlderThan: time.Millisecond * 50,
 		},
 	} {
 		testFlush(t, test.seq, test.delay, test.flushOlderThan)
+	}
+}
+
+// Pages are queued by sequence number, not by age: whatever is queued in front
+// of a page must not keep it from being flushed.
+func TestFlushOldPageBehindNewer(t *testing.T) {
+	for i, test := range []struct {
+		seqs   []uint32 // one packet per second, its index as payload
+		older  int      // flush what is older than packet #older
+		want   [][]byte
+		queued int64
+	}{
+		// newer page in front of the old one
+		{seqs: []uint32{1010, 1005, 1020}, older: 1, want: [][]byte{{1}, {0}}, queued: 1},
+		// newer page contiguous to the old one
+		{seqs: []uint32{1010, 1011, 1020}, older: 1, want: [][]byte{{0, 1}}, queued: 1},
+		// nothing is old enough
+		{seqs: []uint32{1010, 1005, 1020}, older: 0, want: [][]byte{}, queued: 3},
+		// Sequence.Difference() does not tell the order in the queue
+		{seqs: []uint32{0x10000000, 0x80000000, 0xd0000000, 0x0ffffff0}, older: 4, want: [][]byte{{0}, {1}, {2}, {3}}},
+	} {
+		fact := &testFactory{}
+		a := NewAssembler(NewStreamPool(fact))
+		for j, seq := range test.seqs {
+			tcp := layers.TCP{SrcPort: 1, DstPort: 2, Seq: seq, BaseLayer: layers.BaseLayer{Payload: []byte{byte(j)}}}
+			tcp.SetInternalPortsForTesting()
+			ctx := assemblerSimpleContext(gopacket.CaptureInfo{Timestamp: time.Unix(int64(j), 0)})
+			a.AssembleWithContext(netFlow, &tcp, &ctx)
+		}
+		a.FlushWithOptions(FlushOptions{T: time.Unix(int64(test.older), 0)})
+		got := [][]byte{}
+		for _, r := range fact.reassembly {
+			got = append(got, r.Bytes)
+		}
+		if !reflect.DeepEqual(got, test.want) {
+			t.Errorf("test %v:\nwant: %v\n got: %v\n", i, test.want, got)
+		}
+		if a.pc.used.Load() != test.queued {
+			t.Errorf("test %v: %d pages still queued, want %d", i, a.pc.used.Load(), test.queued)
+		}
 	}
 }
 
@@ -1235,6 +1571,139 @@ func TestKeepWithOutOfOrderPacketAndManualFlush(t *testing.T) {
 			keep:  pageBytes,
 			want:  []byte{},
 			flush: true,
+		},
+	})
+}
+
+func TestKeepInLivePacketFollowedByQueuedPage(t *testing.T) {
+	// The live packet fills a gap, so it is followed by the page queued for
+	// the out of order packet. The offset to keep from lies within the live
+	// packet and must not be applied to that page as well: this would either
+	// panic (page shorter than the offset) or drop the kept bytes.
+	for _, queued := range [][]byte{{6, 7}, {6, 7, 8, 9}} {
+		next := byte(6 + len(queued))
+		testKeep(t, []testKeepSequence{
+			{
+				tcp: layers.TCP{
+					SrcPort:   1,
+					DstPort:   2,
+					SYN:       true,
+					Seq:       999,
+					BaseLayer: layers.BaseLayer{Payload: []byte{0}},
+				},
+				keep: 1,
+				want: []byte{0},
+			},
+			{
+				tcp: layers.TCP{
+					SrcPort:   1,
+					DstPort:   2,
+					Seq:       1006,
+					BaseLayer: layers.BaseLayer{Payload: queued},
+				},
+				want: []byte{},
+			},
+			{
+				tcp: layers.TCP{
+					SrcPort:   1,
+					DstPort:   2,
+					Seq:       1001,
+					BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3, 4, 5}},
+				},
+				keep: 3,
+				want: append([]byte{1, 2, 3, 4, 5}, queued...),
+			},
+			{
+				tcp: layers.TCP{
+					SrcPort:   1,
+					DstPort:   2,
+					Seq:       1006 + uint32(len(queued)),
+					BaseLayer: layers.BaseLayer{Payload: []byte{next}},
+				},
+				want: append(append([]byte{4, 5}, queued...), next),
+			},
+		})
+	}
+}
+
+// Closing a half-connection must give the pages it kept for the Stream
+// back to the page cache.
+func TestKeepThenCloseReleasesPages(t *testing.T) {
+	fact := &testKeepFactory{t: t, keep: 1}
+	p := NewStreamPool(fact)
+	a := NewAssembler(p)
+	for _, tcp := range []layers.TCP{
+		{SrcPort: 1, DstPort: 2, SYN: true, Seq: 1000, BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}}},
+		{SrcPort: 1, DstPort: 2, FIN: true, Seq: 1004},
+	} {
+		tcp.SetInternalPortsForTesting()
+		a.Assemble(netFlow, &tcp)
+	}
+	if a.pc.used.Load() != 0 {
+		t.Errorf("%d pages still in use after close, want 0", a.pc.used.Load())
+	}
+}
+
+// Pages buffered by one Assembler and flushed by another one sharing its
+// StreamPool must no longer count against the first one's limit.
+func TestSharedPoolFlush(t *testing.T) {
+	fact := &testFactory{}
+	p := NewStreamPool(fact)
+	a := NewAssembler(p)
+	a.MaxBufferedPagesTotal = 4
+	flusher := NewAssembler(p)
+	for i := 0; i < 3; i++ {
+		tcp := layers.TCP{
+			SrcPort:   1,
+			DstPort:   2,
+			Seq:       uint32(1000 + 10*i),
+			BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}},
+		}
+		tcp.SetInternalPortsForTesting()
+		a.Assemble(netFlow, &tcp)
+	}
+	flusher.FlushAll()
+	if got := a.pc.used.Load(); got != 0 {
+		t.Errorf("assembler has %d pages in use after flush, want 0", got)
+	}
+	if got := flusher.pc.used.Load(); got != 0 {
+		t.Errorf("flusher has %d pages in use after flush, want 0", got)
+	}
+}
+
+// Consuming a kept page must not lower the page count below what is
+// queued, or the per-connection limit stops applying.
+func TestKeepThenConsumeKeepsPageLimit(t *testing.T) {
+	testKeep(t, []testKeepSequence{
+		{
+			tcp:  layers.TCP{SrcPort: 1, DstPort: 2, SYN: true, Seq: 1000, BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}}},
+			keep: 1,
+			want: []byte{1, 2, 3},
+		},
+		{
+			// keeping from the end consumes the kept page
+			tcp:  layers.TCP{SrcPort: 1, DstPort: 2, Seq: 1004, BaseLayer: layers.BaseLayer{Payload: []byte{4}}},
+			keep: 3,
+			want: []byte{2, 3, 4},
+		},
+		// Four out-of-order segments reach the limit of 4 pages: the
+		// first is pushed out with the gap in front of it.
+		{
+			tcp:  layers.TCP{SrcPort: 1, DstPort: 2, Seq: 1010, BaseLayer: layers.BaseLayer{Payload: []byte{10}}},
+			want: []byte{},
+		},
+		{
+			tcp:  layers.TCP{SrcPort: 1, DstPort: 2, Seq: 1012, BaseLayer: layers.BaseLayer{Payload: []byte{12}}},
+			want: []byte{},
+		},
+		{
+			tcp:  layers.TCP{SrcPort: 1, DstPort: 2, Seq: 1014, BaseLayer: layers.BaseLayer{Payload: []byte{14}}},
+			want: []byte{},
+		},
+		{
+			tcp:     layers.TCP{SrcPort: 1, DstPort: 2, Seq: 1016, BaseLayer: layers.BaseLayer{Payload: []byte{16}}},
+			want:    []byte{10},
+			skipped: 5,
 		},
 	})
 }
@@ -1978,5 +2447,321 @@ func TestReassemblyObjectCaptureInfo(t *testing.T) {
 		if !reflect.DeepEqual(expected, ci) {
 			t.Errorf("test CaptureInfo(%d):\nwant: %v\n got: %v\n", c.offset, expected, ci)
 		}
+	}
+}
+
+/* For context checks: records the context of each chunk and of each call */
+type testContextFactory struct {
+	keep    int
+	chunks  []int
+	calls   []AssemblerContext
+	packets int
+}
+
+func (t *testContextFactory) New(a, b gopacket.Flow, tcp *layers.TCP, ac AssemblerContext) Stream {
+	return t
+}
+func (t *testContextFactory) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir TCPFlowDirection, seq Sequence, start *bool, ac AssemblerContext) bool {
+	return true
+}
+func (t *testContextFactory) ReassembledSG(sg ScatterGather, ac AssemblerContext) {
+	t.chunks = t.chunks[:0]
+	l, _ := sg.Lengths()
+	for offset := 0; offset < l; offset += pageBytes / 2 {
+		t.chunks = append(t.chunks, sg.CaptureInfo(offset).InterfaceIndex)
+	}
+	t.calls = append(t.calls, ac)
+	t.packets = sg.Stats().Packets
+	if t.keep >= 0 {
+		sg.KeepFrom(t.keep)
+	}
+}
+func (t *testContextFactory) ReassemblyComplete(ac AssemblerContext) bool {
+	return true
+}
+
+// Every page of a queued packet shall give access to the packet's context.
+func TestLargePacketContext(t *testing.T) {
+	fact := &testContextFactory{keep: pageBytes * 2}
+	a := NewAssembler(NewStreamPool(fact))
+	for i, tcp := range []layers.TCP{
+		{SrcPort: 1, DstPort: 2, Seq: 1001, BaseLayer: layers.BaseLayer{Payload: make([]byte, pageBytes*3)}},
+		{SrcPort: 1, DstPort: 2, Seq: 1000, SYN: true},
+	} {
+		tcp.SetInternalPortsForTesting()
+		a.AssembleWithContext(netFlow, &tcp, testCustomContext(i+1))
+	}
+	if want := []int{1, 1, 1, 1, 1, 1}; !reflect.DeepEqual(fact.chunks, want) {
+		t.Errorf("queued pages:\nwant: %v\n got: %v\n", want, fact.chunks)
+	}
+	if fact.packets != 2 {
+		t.Errorf("queued pages: want 2 packets, got %d", fact.packets)
+	}
+	// The last page has been kept, and is now the first chunk
+	tcp := layers.TCP{SrcPort: 1, DstPort: 2, Seq: 1001 + pageBytes*3, BaseLayer: layers.BaseLayer{Payload: []byte{1}}}
+	tcp.SetInternalPortsForTesting()
+	a.AssembleWithContext(netFlow, &tcp, testCustomContext(3))
+	if want := []int{1, 1, 3}; !reflect.DeepEqual(fact.chunks, want) {
+		t.Errorf("kept page:\nwant: %v\n got: %v\n", want, fact.chunks)
+	}
+	if fact.packets != 1 {
+		t.Errorf("kept page: want 1 packet, got %d", fact.packets)
+	}
+}
+
+// A page which is not the first of its packet can end up first in the queue.
+func TestLargePacketContextFlush(t *testing.T) {
+	fact := &testContextFactory{keep: -1}
+	a := NewAssembler(NewStreamPool(fact))
+	for i, tcp := range []layers.TCP{
+		{SrcPort: 1, DstPort: 2, Seq: 2000, BaseLayer: layers.BaseLayer{Payload: make([]byte, pageBytes*3)}},
+		{SrcPort: 1, DstPort: 2, Seq: 2099, SYN: true},
+		{SrcPort: 1, DstPort: 2, Seq: 2100, BaseLayer: layers.BaseLayer{Payload: make([]byte, pageBytes*2)}},
+	} {
+		tcp.SetInternalPortsForTesting()
+		a.AssembleWithContext(netFlow, &tcp, testCustomContext(i+1))
+	}
+	a.FlushAll()
+	want := []AssemblerContext{testCustomContext(2), testCustomContext(3), testCustomContext(1), testCustomContext(1)}
+	if !reflect.DeepEqual(fact.calls, want) {
+		t.Errorf("contexts:\nwant: %v\n got: %v\n", want, fact.calls)
+	}
+}
+
+// testRaceFactory runs race from its first call to New, which is where another
+// Assembler sharing the StreamPool can get to add the same connection first.
+type testRaceFactory struct {
+	testFactoryBench
+	race func()
+	dirs []TCPFlowDirection
+}
+
+func (t *testRaceFactory) New(a, b gopacket.Flow, tcp *layers.TCP, ac AssemblerContext) Stream {
+	if race := t.race; race != nil {
+		t.race = nil
+		race()
+	}
+	return t
+}
+func (t *testRaceFactory) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir TCPFlowDirection, seq Sequence, start *bool, ac AssemblerContext) bool {
+	t.dirs = append(t.dirs, dir)
+	return true
+}
+
+// Two Assemblers racing to add the same connection, from either direction,
+// must end up sharing one pool entry.
+func TestConnectionAddedWhileCreatingStream(t *testing.T) {
+	c2s := layers.TCP{SrcPort: 1, DstPort: 2, SYN: true}
+	s2c := layers.TCP{SrcPort: 2, DstPort: 1, SYN: true, ACK: true, Ack: 1}
+	c2s.SetInternalPortsForTesting()
+	s2c.SetInternalPortsForTesting()
+	for _, test := range []struct {
+		name     string
+		otherNet gopacket.Flow
+		otherTCP *layers.TCP
+		want     []TCPFlowDirection
+	}{
+		{"same direction", netFlow, &c2s, []TCPFlowDirection{TCPDirClientToServer, TCPDirClientToServer}},
+		{"other direction", netFlow.Reverse(), &s2c, []TCPFlowDirection{TCPDirClientToServer, TCPDirServerToClient}},
+	} {
+		tf := &testRaceFactory{}
+		pool := NewStreamPool(tf)
+		tf.race = func() { NewAssembler(pool).Assemble(test.otherNet, test.otherTCP) }
+		NewAssembler(pool).Assemble(netFlow, &c2s)
+		if !reflect.DeepEqual(tf.dirs, test.want) {
+			t.Errorf("%s: packets accepted as %v, want %v", test.name, tf.dirs, test.want)
+		}
+		if n := len(pool.conns); n != 1 {
+			t.Errorf("%s: %d connections in the pool, want 1", test.name, n)
+		}
+		if n := len(pool.free); n != initialAllocSize-1 {
+			t.Errorf("%s: %d free connections left, want %d", test.name, n, initialAllocSize-1)
+		}
+	}
+}
+
+// testReuseFactory records every stream it creates and runs onComplete from
+// ReassemblyComplete, while the Assembler still holds the connection lock.
+type testReuseStream struct {
+	fact  *testReuseFactory
+	flow  gopacket.Flow
+	bytes []byte
+}
+
+func (s *testReuseStream) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir TCPFlowDirection, seq Sequence, start *bool, ac AssemblerContext) bool {
+	return true
+}
+func (s *testReuseStream) ReassembledSG(sg ScatterGather, ac AssemblerContext) {
+	l, _ := sg.Lengths()
+	s.bytes = append(s.bytes, sg.Fetch(l)...)
+}
+func (s *testReuseStream) ReassemblyComplete(ac AssemblerContext) bool {
+	if s.fact.onComplete != nil {
+		s.fact.onComplete()
+	}
+	return true
+}
+
+type testReuseFactory struct {
+	streams    []*testReuseStream
+	onComplete func()
+}
+
+func (f *testReuseFactory) New(a, b gopacket.Flow, tcp *layers.TCP, ac AssemblerContext) Stream {
+	s := &testReuseStream{fact: f, flow: b}
+	f.streams = append(f.streams, s)
+	return s
+}
+
+func (f *testReuseFactory) bytesFor(flow gopacket.Flow) [][]byte {
+	var got [][]byte
+	for _, s := range f.streams {
+		if s.flow == flow {
+			got = append(got, s.bytes)
+		}
+	}
+	return got
+}
+
+// An Assembler that looked a connection up and then waited for its lock must
+// not use it once another Assembler has removed it and the pool has handed
+// it out again for a different flow.
+func TestConnectionReusedWhileWaitingForLock(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	fact := &testReuseFactory{}
+	pool := NewStreamPool(fact)
+	closer, waiter, third := NewAssembler(pool), NewAssembler(pool), NewAssembler(pool)
+	first := layers.TCP{SrcPort: 1, DstPort: 2, SYN: true, Seq: 1000, BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}}}
+	again := layers.TCP{SrcPort: 1, DstPort: 2, SYN: true, Seq: 5000, BaseLayer: layers.BaseLayer{Payload: []byte{4, 5, 6}}}
+	other := layers.TCP{SrcPort: 3, DstPort: 4, SYN: true, Seq: 7000, BaseLayer: layers.BaseLayer{Payload: []byte{7, 8, 9}}}
+	for _, tcp := range []*layers.TCP{&first, &again, &other} {
+		tcp.SetInternalPortsForTesting()
+	}
+	closer.Assemble(netFlow, &first)
+
+	var wg sync.WaitGroup
+	fact.onComplete = func() {
+		fact.onComplete = nil
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			waiter.Assemble(netFlow, &again)
+		}()
+		// Let waiter look the connection up and block on its lock before
+		// closer removes it.
+		time.Sleep(20 * time.Millisecond)
+	}
+	closer.FlushAll()
+	// Recycle the freed connection object for another flow before waiter
+	// gets the lock.
+	third.Assemble(netFlow, &other)
+	wg.Wait()
+
+	want := [][]byte{{1, 2, 3}, {4, 5, 6}}
+	if got := fact.bytesFor(first.TransportFlow()); !reflect.DeepEqual(got, want) {
+		t.Errorf("first flow: got %v, want %v", got, want)
+	}
+	want = [][]byte{{7, 8, 9}}
+	if got := fact.bytesFor(other.TransportFlow()); !reflect.DeepEqual(got, want) {
+		t.Errorf("other flow: got %v, want %v", got, want)
+	}
+}
+
+// A connection parked on the free list must not keep its Stream alive.
+func TestRemoveDropsReferences(t *testing.T) {
+	fact := &testFactory{}
+	p := NewStreamPool(fact)
+	a := NewAssembler(p)
+	c2s := []layers.TCP{
+		{SrcPort: 1, DstPort: 2, SYN: true, Seq: 1000, BaseLayer: layers.BaseLayer{Payload: []byte{1, 2, 3}}},
+		{SrcPort: 1, DstPort: 2, FIN: true, Seq: 1004},
+	}
+	s2c := []layers.TCP{
+		{SrcPort: 2, DstPort: 1, SYN: true, ACK: true, Seq: 2000, Ack: 1001},
+		{SrcPort: 2, DstPort: 1, FIN: true, Seq: 2001},
+	}
+	c2s[0].SetInternalPortsForTesting()
+	a.Assemble(netFlow, &c2s[0])
+	var conn *connection
+	for _, c := range p.conns {
+		conn = c
+	}
+	for i := range s2c {
+		s2c[i].SetInternalPortsForTesting()
+		a.Assemble(netFlow.Reverse(), &s2c[i])
+	}
+	c2s[1].SetInternalPortsForTesting()
+	a.Assemble(netFlow, &c2s[1])
+
+	if n := len(p.conns); n != 0 {
+		t.Fatalf("%d connections still in the pool, want 0", n)
+	}
+	if conn.c2s.stream != nil || conn.s2c.stream != nil {
+		t.Errorf("removed connection still references its Stream")
+	}
+	if len(p.free) == 0 || p.free[len(p.free)-1] != conn {
+		t.Errorf("removed connection is not on top of the free list")
+	}
+}
+
+/* Keeps closed connections (ReassemblyComplete returns false), counts streams and bytes */
+type testPortReuseFactory struct {
+	streams int
+	bytes   []byte
+}
+
+func (t *testPortReuseFactory) New(a, b gopacket.Flow, tcp *layers.TCP, ac AssemblerContext) Stream {
+	t.streams++
+	return t
+}
+func (t *testPortReuseFactory) Accept(tcp *layers.TCP, ci gopacket.CaptureInfo, dir TCPFlowDirection, seq Sequence, start *bool, ac AssemblerContext) bool {
+	return true
+}
+func (t *testPortReuseFactory) ReassembledSG(sg ScatterGather, ac AssemblerContext) {
+	l, _ := sg.Lengths()
+	t.bytes = append(t.bytes, sg.Fetch(l)...)
+}
+func (t *testPortReuseFactory) ReassemblyComplete(ac AssemblerContext) bool {
+	return false
+}
+
+// A connection kept in the pool after both FINs must not swallow a new
+// connection on the same 4-tuple: its SYN starts a new stream.
+func TestPortReuseAfterKeptClose(t *testing.T) {
+	fact := &testPortReuseFactory{}
+	p := NewStreamPool(fact)
+	a := NewAssembler(p)
+	ts := time.Unix(1432538521, 566690000)
+	send := func(dir TCPFlowDirection, tcp layers.TCP) {
+		flow := netFlow
+		tcp.SrcPort, tcp.DstPort = 54842, 53
+		if dir == TCPDirServerToClient {
+			flow = flow.Reverse()
+			tcp.SrcPort, tcp.DstPort = 53, 54842
+		}
+		tcp.SetInternalPortsForTesting()
+		ts = ts.Add(time.Millisecond)
+		ctx := assemblerSimpleContext(gopacket.CaptureInfo{Timestamp: ts})
+		a.AssembleWithContext(flow, &tcp, &ctx)
+	}
+	connection := func(seq, ack uint32, payload []byte) {
+		send(TCPDirClientToServer, layers.TCP{SYN: true, Seq: seq})
+		send(TCPDirServerToClient, layers.TCP{SYN: true, ACK: true, Seq: ack, Ack: seq + 1})
+		send(TCPDirClientToServer, layers.TCP{ACK: true, Seq: seq + 1, Ack: ack + 1, BaseLayer: layers.BaseLayer{Payload: payload}})
+		send(TCPDirClientToServer, layers.TCP{FIN: true, ACK: true, Seq: seq + 1 + uint32(len(payload)), Ack: ack + 1})
+		send(TCPDirServerToClient, layers.TCP{FIN: true, ACK: true, Seq: ack + 1, Ack: seq + 2 + uint32(len(payload))})
+		send(TCPDirClientToServer, layers.TCP{ACK: true, Seq: seq + 2 + uint32(len(payload)), Ack: ack + 2})
+	}
+	connection(1000, 5000, []byte("first"))
+	if fact.streams != 1 || string(fact.bytes) != "first" {
+		t.Fatalf("first connection: got %d streams, bytes %q", fact.streams, fact.bytes)
+	}
+	// same 4-tuple, new ISNs
+	connection(2000000, 6000000, []byte("second"))
+	if fact.streams != 2 {
+		t.Fatalf("second connection on the same 4-tuple: got %d streams, expected 2", fact.streams)
+	}
+	if string(fact.bytes) != "firstsecond" {
+		t.Fatalf("second connection on the same 4-tuple: got bytes %q, expected %q", fact.bytes, "firstsecond")
 	}
 }

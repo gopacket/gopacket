@@ -6,6 +6,7 @@
 package layers
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"reflect"
@@ -276,7 +277,7 @@ func TestGREDecodeFromBytesTruncatedOptionalFields(t *testing.T) {
 		},
 		{
 			name: "missing ack field",
-			data: []byte{0x00, 0x80, 0x08, 0x00},
+			data: []byte{0x00, 0x81, 0x88, 0x0b},
 		},
 		{
 			name: "routing sre length overruns packet",
@@ -299,6 +300,81 @@ func TestGREDecodeFromBytesTruncatedOptionalFields(t *testing.T) {
 				t.Fatal("expected packet to be marked truncated")
 			}
 		})
+	}
+}
+
+// Only enhanced GRE (version 1) carries an acknowledgment number. In version
+// 0 the same bit is reserved and a receiver ignores it, so the decoder must
+// not shift the payload by four bytes when it is set.
+func TestGREDecodeFromBytesAck(t *testing.T) {
+	tests := []struct {
+		name       string
+		data       []byte
+		ackPresent bool
+		ack        uint32
+		headerLen  int
+	}{
+		{
+			name:       "version 1 has an ack field",
+			data:       []byte{0x20, 0x81, 0x88, 0x0b, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x04},
+			ackPresent: true,
+			ack:        0x01020304,
+			headerLen:  12,
+		},
+		{
+			name:      "version 0 ignores the reserved bit",
+			data:      []byte{0x00, 0x80, 0x08, 0x00, 0x01, 0x02, 0x03, 0x04},
+			headerLen: 4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gre GRE
+			if err := gre.DecodeFromBytes(tt.data, gopacket.NilDecodeFeedback); err != nil {
+				t.Fatal("unexpected decode error:", err)
+			}
+			if gre.AckPresent != tt.ackPresent || gre.Ack != tt.ack {
+				t.Errorf("got AckPresent=%v Ack=%#x, want AckPresent=%v Ack=%#x", gre.AckPresent, gre.Ack, tt.ackPresent, tt.ack)
+			}
+			if !bytes.Equal(gre.Contents, tt.data[:tt.headerLen]) || !bytes.Equal(gre.Payload, tt.data[tt.headerLen:]) {
+				t.Errorf("got header %x payload %x, want header length %d", gre.Contents, gre.Payload, tt.headerLen)
+			}
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{}, &gre, gopacket.Payload(gre.Payload)); err != nil {
+				t.Fatal("unexpected serialize error:", err)
+			}
+			if !bytes.Equal(buf.Bytes(), tt.data) {
+				t.Errorf("serialized to %x, want %x", buf.Bytes(), tt.data)
+			}
+		})
+	}
+}
+
+func TestGREDecodeFromBytesSourceRouteEntryLimit(t *testing.T) {
+	const maxGRESourceRouteEntries = 32
+
+	build := func(entries int) []byte {
+		data := []byte{0x40, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00}
+		for i := 0; i < entries; i++ {
+			data = append(data, 0xff, 0xff, 0x00, 0x00)
+		}
+		return append(data, 0x00, 0x00, 0x00, 0x00)
+	}
+
+	var gre GRE
+	if err := gre.DecodeFromBytes(build(maxGRESourceRouteEntries), gopacket.NilDecodeFeedback); err != nil {
+		t.Fatalf("unexpected decode error at the limit: %v", err)
+	}
+	entries := 0
+	for sre := gre.GRERouting; sre != nil; sre = sre.Next {
+		entries++
+	}
+	if entries != maxGRESourceRouteEntries {
+		t.Fatalf("decoded %d source route entries, want %d", entries, maxGRESourceRouteEntries)
+	}
+	if err := gre.DecodeFromBytes(build(maxGRESourceRouteEntries+1), gopacket.NilDecodeFeedback); err == nil {
+		t.Fatal("expected decode error above the limit")
 	}
 }
 
@@ -433,4 +509,88 @@ func setNetworkLayer(layers []gopacket.SerializableLayer) error {
 		}
 	}
 	return nil
+}
+
+// With routing and ack both present every header byte must be written.
+func TestGRERoutingAndAckEncode(t *testing.T) {
+	want := []byte{
+		0x40, 0x81, 0x08, 0x00, // flags, version, protocol
+		0x00, 0x00, 0x00, 0x00, // checksum, offset
+		0x08, 0x00, 0x00, 0x04, 0x0a, 0x00, 0x00, 0x09, // SRE
+		0x00, 0x00, 0x00, 0x00, // NULL SRE
+		0xa1, 0xa2, 0xa3, 0xa4, // ack
+	}
+	var gre GRE
+	if err := gre.DecodeFromBytes(want, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	// Dirty the buffer's memory, every header byte must be written.
+	buf := gopacket.NewSerializeBuffer()
+	dirty, err := buf.PrependBytes(len(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range dirty {
+		dirty[i] = 0xff
+	}
+	buf.Clear()
+	if err := gre.SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.Bytes(); !reflect.DeepEqual(want, got) {
+		t.Errorf("Encode mismatch, \nwant: %v\ngot %v\n", want, got)
+	}
+}
+
+// testERSPANInnerFrame is the mirrored frame of the ERSPAN over GRE tests:
+// Ethernet, IPv4 192.168.1.2 > 192.168.1.1, UDP 1111 > 5555.
+var testERSPANInnerFrame = []byte{
+	0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x08, 0x00,
+	0x45, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x40, 0x11, 0xf7, 0x78, 0xc0, 0xa8, 0x01, 0x02, 0xc0, 0xa8, 0x01, 0x01,
+	0x04, 0x57, 0x15, 0xb3, 0x00, 0x0c, 0x00, 0x00, 0x68, 0x69, 0x0a, 0x00,
+}
+
+func TestERSPANOverGRE(t *testing.T) {
+	inner := []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv4, LayerTypeUDP, gopacket.LayerTypePayload}
+	erspan2Header := []byte{0x10, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00}
+	for _, test := range []struct {
+		name   string
+		header []byte
+		want   []gopacket.LayerType
+	}{
+		{
+			name:   "type I",
+			header: []byte{0x00, 0x00, 0x88, 0xbe},
+			want:   append([]gopacket.LayerType{LayerTypeGRE}, inner...),
+		},
+		{
+			name:   "type II",
+			header: append([]byte{0x10, 0x00, 0x88, 0xbe, 0x00, 0x00, 0x00, 0x01}, erspan2Header...),
+			want:   append([]gopacket.LayerType{LayerTypeGRE, LayerTypeERSPANII}, inner...),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			data := append(test.header, testERSPANInnerFrame...)
+			p := gopacket.NewPacket(data, LayerTypeGRE, gopacket.Default)
+			if p.ErrorLayer() != nil {
+				t.Error("Failed to decode packet:", p.ErrorLayer().Error())
+			}
+			checkLayers(p, test.want, t)
+
+			var gre GRE
+			var erspan2 ERSPANII
+			var eth Ethernet
+			var ip4 IPv4
+			var udp UDP
+			var payload gopacket.Payload
+			parser := gopacket.NewDecodingLayerParser(LayerTypeGRE, &gre, &erspan2, &eth, &ip4, &udp, &payload)
+			var got []gopacket.LayerType
+			if err := parser.DecodeLayers(data, &got); err != nil {
+				t.Error("Failed to decode layers:", err)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Errorf("DecodingLayerParser layers mismatch, \nwant %v\ngot  %v\n", test.want, got)
+			}
+		})
+	}
 }

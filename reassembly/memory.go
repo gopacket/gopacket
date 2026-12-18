@@ -10,6 +10,7 @@ import (
 	"flag"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopacket/gopacket/layers"
@@ -21,10 +22,12 @@ var memLog = flag.Bool("assembly_memuse_log", defaultDebug, "If true, the github
  * pageCache
  */
 // pageCache is a concurrency-unsafe store of page objects we use to avoid
-// memory allocation as much as we can.
+// memory allocation as much as we can.  Assemblers sharing a StreamPool pop
+// each other's pages off a connection, so used is charged to the owning
+// cache and may be updated by other Assemblers.
 type pageCache struct {
 	pagePool     *sync.Pool
-	used         int
+	used         atomic.Int64
 	pageRequests int64
 }
 
@@ -41,13 +44,14 @@ func (c *pageCache) next(ts time.Time) (p *page) {
 	if *memLog {
 		c.pageRequests++
 		if c.pageRequests&0xFFFF == 0 {
-			log.Println("PageCache:", c.pageRequests, "requested,", c.used, "used,")
+			log.Println("PageCache:", c.pageRequests, "requested,", c.used.Load(), "used,")
 		}
 	}
 	p = c.pagePool.Get().(*page)
 	p.seen = ts
 	p.bytes = p.buf[:0]
-	c.used++
+	p.owner = c
+	c.used.Add(1)
 	if *memLog {
 		log.Printf("allocator returns %s\n", p)
 	}
@@ -57,7 +61,7 @@ func (c *pageCache) next(ts time.Time) (p *page) {
 
 // replace replaces a page into the pageCache.
 func (c *pageCache) replace(p *page) {
-	c.used--
+	p.owner.used.Add(-1)
 	if *memLog {
 		log.Printf("replacing %s\n", p)
 	}
@@ -120,13 +124,25 @@ func (p *StreamPool) Dump() {
 	}
 }
 
+// remove takes conn out of the pool and parks it on the free list.  The
+// caller must hold conn.mu.
 func (p *StreamPool) remove(conn *connection) {
+	if conn.removed {
+		return
+	}
 	p.mu.Lock()
 	if _, ok := p.conns[conn.key]; ok {
 		delete(p.conns, conn.key)
 		p.free = append(p.free, conn)
 	}
 	p.mu.Unlock()
+
+	// A parked connection must keep neither its Stream nor its pages alive,
+	// and an Assembler still waiting for its lock must see it is gone.
+	conn.removed = true
+	for _, half := range []*halfconnection{&conn.c2s, &conn.s2c} {
+		half.stream, half.saved, half.first, half.last = nil, nil, nil, nil
+	}
 }
 
 // NewStreamPool creates a new connection pool.  Streams will
@@ -162,7 +178,11 @@ func (p *StreamPool) newConnection(k key, s Stream, ts time.Time) (c *connection
 	}
 	index := len(p.free) - 1
 	c, p.free = p.free[index], p.free[:index]
+	// An Assembler that looked c up before it was removed may still hold its
+	// lock.  It never waits for p.mu once c is removed, so this can't deadlock.
+	c.mu.Lock()
 	c.reset(k, s, ts)
+	c.mu.Unlock()
 	return c, &c.c2s, &c.s2c
 }
 
@@ -195,15 +215,15 @@ func (p *StreamPool) getConnection(k key, end bool, ts time.Time, tcp *layers.TC
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	conn, half, rev = p.newConnection(k, s, ts)
-	conn2, half2, rev2 := p.getHalf(k)
-	if conn2 != nil {
-		if conn2.key != k {
-			panic("FIXME: other dir added in the meantime...")
-		}
+
+	// Another Assembler may have added the connection in the meantime, from
+	// either direction: getHalf orders the halves for k in both cases.
+	conn, half, rev = p.getHalf(k)
+	if conn != nil {
 		// FIXME: delete s ?
-		return conn2, half2, rev2
+		return conn, half, rev
 	}
+	conn, half, rev = p.newConnection(k, s, ts)
 	p.conns[k] = conn
 	return conn, half, rev
 }

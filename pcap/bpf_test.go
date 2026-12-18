@@ -6,12 +6,117 @@
 package pcap
 
 import (
+	"io"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
 )
+
+func TestBPFSetFilterOffline(t *testing.T) {
+	// Only two packets in the fixture are longer than 100 bytes.
+	wantLengths := []int{138, 421}
+	for _, test := range []struct {
+		name string
+		set  func(*Handle) error
+	}{
+		{"SetBPFFilter", func(h *Handle) error { return h.SetBPFFilter("len > 100") }},
+		{"SetBPFInstructionFilter", func(h *Handle) error {
+			return h.SetBPFInstructionFilter([]BPFInstruction{
+				{Code: 0x80},                // ld len
+				{Code: 0x25, Jf: 1, K: 100}, // jgt #100
+				{Code: 0x06, K: 65535},      // ret #65535
+				{Code: 0x06},                // ret #0
+			})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h, err := OpenOffline("test_ethernet.pcap")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			if err := test.set(h); err != nil {
+				t.Fatal(err)
+			}
+			runtime.GC()
+			var lengths []int
+			for {
+				_, ci, err := h.ReadPacketData()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				lengths = append(lengths, ci.Length)
+			}
+			if !slices.Equal(lengths, wantLengths) {
+				t.Errorf("matched packet lengths %v, want %v", lengths, wantLengths)
+			}
+		})
+	}
+}
+
+// Heap corruption from freeing an instruction filter on Windows could surface
+// on a subsequent capture file read (google/gopacket#922).
+func TestBPFFinalizersThenPcapFileRead(t *testing.T) {
+	h, err := pcapOpenDead(layers.LinkTypeEthernet, 65535)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	tests := []struct {
+		name   string
+		filter func() (*BPF, error)
+	}{
+		{"Text", func() (*BPF, error) { return h.NewBPF("less 100") }},
+		{"Instructions", func() (*BPF, error) {
+			insns := []BPFInstruction{{Code: 0x06, K: 65535}} // ret #65535
+			bpf, err := h.NewBPFInstructionFilter(insns)
+			insns[0].K = 0 // The filter owns a copy of the input.
+			return bpf, err
+		}},
+	}
+	finalized := make(chan struct{}, len(tests))
+	for _, test := range tests {
+		if !t.Run(test.name, func(t *testing.T) {
+			bpf, err := test.filter()
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime.GC()
+			if !bpf.Matches(gopacket.CaptureInfo{Length: 1}, []byte{0}) {
+				t.Error("filter did not match after garbage collection")
+			}
+			// The runtime finalizes bpf before the bpfFilter it references.
+			runtime.SetFinalizer(bpf.bpf, func(*bpfFilter) { finalized <- struct{}{} })
+		}) {
+			return
+		}
+	}
+
+	runtime.GC()
+	// A later collection can finalize the bpfFilters after the BPF finalizers run.
+	gc := time.NewTicker(25 * time.Millisecond)
+	defer gc.Stop()
+	timeout := time.After(10 * time.Second)
+	for remaining := len(tests); remaining > 0; {
+		select {
+		case <-finalized:
+			remaining--
+		case <-gc.C:
+			runtime.GC()
+		case <-timeout:
+			t.Fatalf("timed out waiting for %d BPF finalizers", remaining)
+		}
+	}
+	t.Run("PcapFileRead", TestPcapFileRead)
+}
 
 var (
 	snaplen = 65535

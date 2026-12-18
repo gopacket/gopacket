@@ -57,13 +57,14 @@ func (r *NgReader) readHWAddr(nr *NgNameRecord, length int) error {
 	if _, err := r.readBytes(r.buf[:length]); err != nil {
 		return fmt.Errorf("could not read EUI address: %v", err)
 	}
-	nr.Addr = newHWAddress(r.buf[:])
+	nr.Addr = newHWAddress(r.buf[:length])
 	return nil
 }
 
 func (r *NgReader) readNameResolutionBlock() error {
 
-	for r.currentBlock.length > 0 {
+	// a record header needs 4 bytes; a block that ends in less has no more records
+	for r.currentBlock.length >= 4 {
 		// Read name record header
 		if _, err := r.readBytes(r.buf[:4]); err != nil {
 			return fmt.Errorf("could not read NameRecord Header block length: %v", err)
@@ -76,7 +77,22 @@ func (r *NgReader) readNameResolutionBlock() error {
 
 		var nameRecord = NgNameRecord{}
 		length := min(int(nrh.recordLength), int(r.currentBlock.length))
-		padding := paddingBytes32b(length)
+		// like the record, its padding can't go past the end of the block
+		padding := min(paddingBytes32b(length), int(r.currentBlock.length)-length)
+		addressLength := 0
+		switch nrh.recordType {
+		case ngNameRecordIPv4:
+			addressLength = 4
+		case ngNameRecordIPv6:
+			addressLength = 16
+		case ngNameRecordEUI48:
+			addressLength = 6
+		case ngNameRecordEUI64:
+			addressLength = 8
+		}
+		if length < addressLength {
+			return fmt.Errorf("name record of type %d is too short for its address", nrh.recordType)
+		}
 
 		switch nrh.recordType {
 		case ngNameRecordIPv4:
@@ -107,16 +123,23 @@ func (r *NgReader) readNameResolutionBlock() error {
 		r.currentBlock.length -= uint32(length)
 		length -= nameRecord.Addr.Len()
 
-		for length > 0 {
-			bstr, err := r.r.ReadBytes(0)
-			if err != nil {
-				return fmt.Errorf("could not read name: %v", err)
-			}
-			length -= len(bstr)
-			name := string(bytes.Trim(bstr, "\x00"))
-			nameRecord.Names = append(nameRecord.Names, name)
+		// Read only the bytes declared by this record.
+		names := make([]byte, length)
+		if _, err := r.readBytes(names); err != nil {
+			return fmt.Errorf("could not read name: %v", err)
 		}
-		r.nameRecords = append(r.nameRecords, nameRecord)
+		// A record is charged for its text and for the string header of each
+		// name, and dropped if the section has no room left for it.
+		size := ngNameRecordSize + length + ngNameSize*bytes.Count(names, []byte{0})
+		if r.nameBytes+size <= ngMaxNameBytes {
+			r.nameBytes += size
+			for len(names) > 0 {
+				var name []byte
+				name, names, _ = bytes.Cut(names, []byte{0})
+				nameRecord.Names = append(nameRecord.Names, string(name))
+			}
+			r.nameRecords = append(r.nameRecords, nameRecord)
+		}
 
 		//consume padding
 		if err := r.discard(padding); err != nil {

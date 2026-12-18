@@ -99,6 +99,11 @@ type DHCPv4 struct {
 	ServerName   []byte
 	File         []byte
 	Options      DHCPOptions
+
+	// overloaded counts the options at the end of Options that were read
+	// from File and ServerName (Option Overload). They are still in those
+	// fields, so SerializeTo and Len leave them out of the options field.
+	overloaded int
 }
 
 // DHCPOptions is used to get nicely printed option lists which would normally
@@ -129,9 +134,15 @@ func (d *DHCPv4) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error 
 		return fmt.Errorf("DHCPv4 length %d too short", len(data))
 	}
 	d.Options = d.Options[:0]
+	d.overloaded = 0
 	d.Operation = DHCPOp(data[0])
 	d.HardwareType = LinkType(data[1])
 	d.HardwareLen = data[2]
+	if d.HardwareLen > 16 {
+		// The BOOTP chaddr field is fixed at 16 bytes (data[28:44]); a larger
+		// hardware length would read past it (and 28+HardwareLen wraps in uint8).
+		return fmt.Errorf("DHCPv4 hardware address length %d exceeds 16", d.HardwareLen)
+	}
 	d.RelayHops = data[3]
 	d.Xid = binary.BigEndian.Uint32(data[4:8])
 	d.Secs = binary.BigEndian.Uint16(data[8:10])
@@ -149,22 +160,56 @@ func (d *DHCPv4) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error 
 
 	if len(data) <= 240 {
 		// DHCP Packet could have no option (??)
+		d.Contents = data
 		return nil
 	}
 
-	options := data[240:]
+	overload, err := d.decodeOptions(data[240:])
+	if err != nil {
+		return err
+	}
 
+	// RFC 2131 section 4.1: with Option Overload the 'file' field and then
+	// the 'sname' field continue the option list. A malformed option there
+	// ends that field; it does not fail a message that decoded before.
+	inField := len(d.Options)
+	if overload&dhcpOverloadFile != 0 {
+		d.decodeOptions(d.File)
+	}
+	if overload&dhcpOverloadSname != 0 {
+		d.decodeOptions(d.ServerName)
+	}
+	d.overloaded = len(d.Options) - inField
+
+	d.Contents = data
+
+	return nil
+}
+
+// Option Overload values (RFC 2132 section 9.3): which fixed fields carry
+// options as well, as a bit set.
+const (
+	dhcpOverloadFile  = 1
+	dhcpOverloadSname = 2
+)
+
+// decodeOptions appends the options of one field to d.Options, up to its End
+// option, and returns the value of its Option Overload option, if any.
+func (d *DHCPv4) decodeOptions(options []byte) (overload byte, err error) {
 	stop := len(options)
 	start := 0
 	for start < stop {
 		o := DHCPOption{}
-		if err := o.decode(options[start:]); err != nil {
-			return err
+		if err = o.decode(options[start:]); err != nil {
+			return overload, err
 		}
 		if o.Type == DHCPOptEnd {
 			break
 		}
 		d.Options = append(d.Options, o)
+		if o.Type == DHCPOptExtOptions && len(o.Data) > 0 {
+			overload = o.Data[0]
+		}
 		// Check if the option is a single byte pad
 		if o.Type == DHCPOptPad {
 			start++
@@ -173,19 +218,34 @@ func (d *DHCPv4) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error 
 		}
 	}
 
-	d.Contents = data
-
-	return nil
+	return overload, nil
 }
 
-// Len returns the length of a DHCPv4 packet.
+// optionsField is the part of Options that the options field carries: the
+// ones decoded from File and ServerName are written with those fields. A
+// caller who trimmed Options after decoding gets them all.
+func (d *DHCPv4) optionsField() DHCPOptions {
+	if d.overloaded <= 0 || d.overloaded > len(d.Options) {
+		return d.Options
+	}
+	return d.Options[:len(d.Options)-d.overloaded]
+}
+
+// Len returns the length of a DHCPv4 packet. The result wraps for a packet
+// longer than 65535 bytes, which only a UDP jumbogram can carry.
 func (d *DHCPv4) Len() uint16 {
-	n := uint16(240)
-	for _, o := range d.Options {
+	return uint16(d.serializedLen())
+}
+
+// serializedLen counts the bytes SerializeTo writes, in int so that a
+// jumbogram-sized message does not wrap.
+func (d *DHCPv4) serializedLen() int {
+	n := 240
+	for _, o := range d.optionsField() {
 		if o.Type == DHCPOptPad {
 			n++
 		} else {
-			n += uint16(o.Length) + 2
+			n += int(o.Length) + 2
 		}
 	}
 	n++ // for opt end
@@ -196,7 +256,7 @@ func (d *DHCPv4) Len() uint16 {
 // SerializationBuffer, implementing gopacket.SerializableLayer.
 // See the docs for gopacket.SerializableLayer for more info.
 func (d *DHCPv4) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOptions) error {
-	plen := int(d.Len())
+	plen := d.serializedLen()
 
 	data, err := b.PrependBytes(plen)
 	if err != nil {
@@ -213,6 +273,9 @@ func (d *DHCPv4) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.Serialize
 	binary.BigEndian.PutUint32(data[4:8], d.Xid)
 	binary.BigEndian.PutUint16(data[8:10], d.Secs)
 	binary.BigEndian.PutUint16(data[10:12], d.Flags)
+	// PrependBytes does not zero, and the copies below may be shorter than
+	// their fixed-width fields.
+	copy(data[12:236], lotsOfZeros[:])
 	copy(data[12:16], d.ClientIP.To4())
 	copy(data[16:20], d.YourClientIP.To4())
 	copy(data[20:24], d.NextServerIP.To4())
@@ -224,7 +287,7 @@ func (d *DHCPv4) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.Serialize
 
 	offset := 240
 	if len(d.Options) > 0 {
-		for _, o := range d.Options {
+		for _, o := range d.optionsField() {
 			if err := o.encode(data[offset:]); err != nil {
 				return err
 			}
@@ -330,6 +393,7 @@ const (
 	DHCPOptT2                    DHCPOpt = 59  // 4, uint32
 	DHCPOptClassID               DHCPOpt = 60  // n, []byte
 	DHCPOptClientID              DHCPOpt = 61  // n >=  2, []byte
+	DHCPOptCaptivePortal         DHCPOpt = 114 // RFC 8910, captive portal API URI
 	DHCPOptDomainSearch          DHCPOpt = 119 // n, string
 	DHCPOptSIPServers            DHCPOpt = 120 // n, url
 	DHCPOptClasslessStaticRoute  DHCPOpt = 121 //
@@ -468,6 +532,8 @@ func (o DHCPOpt) String() string {
 		return "ClassID"
 	case DHCPOptClientID:
 		return "ClientID"
+	case DHCPOptCaptivePortal:
+		return "CaptivePortal"
 	case DHCPOptDomainSearch:
 		return "DomainSearch"
 	case DHCPOptClasslessStaticRoute:
@@ -492,7 +558,7 @@ func (o DHCPOption) String() string {
 
 	case DHCPOptHostname, DHCPOptMeritDumpFile, DHCPOptDomainName, DHCPOptRootPath,
 		DHCPOptExtensionsPath, DHCPOptNISDomain, DHCPOptNetBIOSTCPScope, DHCPOptXFontServer,
-		DHCPOptXDisplayManager, DHCPOptMessage, DHCPOptDomainSearch: // string
+		DHCPOptXDisplayManager, DHCPOptMessage, DHCPOptDomainSearch, DHCPOptCaptivePortal: // string
 		return fmt.Sprintf("Option(%s:%s)", o.Type, string(o.Data))
 
 	case DHCPOptMessageType:

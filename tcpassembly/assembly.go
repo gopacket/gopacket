@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopacket/gopacket"
@@ -98,15 +99,20 @@ type page struct {
 	seq        Sequence
 	index      int
 	prev, next *page
+	owner      *pageCache // the pageCache whose used count includes this page
 	buf        [pageBytes]byte
 }
 
 // pageCache is a concurrency-unsafe store of page objects we use to avoid
 // memory allocation as much as we can.  It grows but never shrinks.
+// Assemblers sharing a StreamPool pop each other's pages off a connection,
+// so used is charged to the owning cache and may be updated by other
+// Assemblers.
 type pageCache struct {
 	free         []*page
 	pcSize       int
-	size, used   int
+	size         int
+	used         atomic.Int64
 	pages        [][]page
 	pageRequests int64
 }
@@ -141,7 +147,7 @@ func (c *pageCache) next(ts time.Time) (p *page) {
 	if *memLog {
 		c.pageRequests++
 		if c.pageRequests&0xFFFF == 0 {
-			log.Println("PageCache:", c.pageRequests, "requested,", c.used, "used,", len(c.free), "free")
+			log.Println("PageCache:", c.pageRequests, "requested,", c.used.Load(), "used,", len(c.free), "free")
 		}
 	}
 	if len(c.free) == 0 {
@@ -152,13 +158,14 @@ func (c *pageCache) next(ts time.Time) (p *page) {
 	p.prev = nil
 	p.next = nil
 	p.Reassembly = Reassembly{Bytes: p.buf[:0], Seen: ts}
-	c.used++
+	p.owner = c
+	c.used.Add(1)
 	return p
 }
 
 // replace replaces a page into the pageCache.
 func (c *pageCache) replace(p *page) {
-	c.used--
+	p.owner.used.Add(-1)
 	c.free = append(c.free, p)
 }
 
@@ -225,6 +232,11 @@ type FlushOptions struct {
 // otherwise it will wait until the next FlushOlderThan to see if bytes [25-30)
 // come in.
 //
+// Bytes are always pushed in sequence order, so a set of bytes is considered at
+// least as old as the sets that follow it: if the timestamp of [30-50) is older
+// than the passed-in time, [15-20) and [20-25) are pushed along with it, however
+// recently they were received.
+//
 // If it pushes all bytes (or there were no sets of bytes to begin with)
 // AND the connection has not received any bytes since the passed-in time,
 // the connection will be closed.
@@ -247,7 +259,14 @@ func (a *Assembler) FlushWithOptions(opt FlushOptions) (flushed, closed int) {
 			conn.mu.Unlock()
 			continue
 		}
-		for conn.first != nil && conn.first.Seen.Before(opt.T) {
+		// Pages are sorted by sequence number, not by age, and can only be
+		// pushed in that order: keep only the pages queued behind the last
+		// one that is too old.
+		keep := 0
+		for p := conn.last; p != nil && !p.Seen.Before(opt.T); p = p.prev {
+			keep++
+		}
+		for conn.first != nil && conn.pages > keep {
 			a.skipFlush(conn)
 			flushed = true
 			if conn.closed {
@@ -488,7 +507,11 @@ func (p *StreamPool) newConnection(k key, s Stream, ts time.Time) (c *connection
 	}
 	index := len(p.free) - 1
 	c, p.free = p.free[index], p.free[:index]
+	// An Assembler that looked c up before it was closed may still hold its
+	// lock.  It never waits for p.mu once c is closed, so this can't deadlock.
+	c.mu.Lock()
 	c.reset(k, s, ts)
+	c.mu.Unlock()
 	return c
 }
 
@@ -504,11 +527,13 @@ func (p *StreamPool) getConnection(k key, end bool, ts time.Time) *connection {
 	}
 	s := p.factory.New(k[0], k[1])
 	p.mu.Lock()
-	conn = p.newConnection(k, s, ts)
+	// Look again before taking a connection off the free list: another
+	// Assembler may have added it while New ran.
 	if conn2 := p.conns[k]; conn2 != nil {
 		p.mu.Unlock()
 		return conn2
 	}
+	conn = p.newConnection(k, s, ts)
 	p.conns[k] = conn
 	p.mu.Unlock()
 	return conn
@@ -547,8 +572,9 @@ func (a *Assembler) AssembleWithTimestamp(netFlow gopacket.Flow, t *layers.TCP, 
 	var conn *connection
 	// This for loop handles a race condition where a connection will close, lock
 	// the connection pool, and remove itself, but before it locked the connection
-	// pool it's returned to another Assemble statement.  This should loop 0-1
-	// times for the VAST majority of cases.
+	// pool it's returned to another Assemble statement.  By the time that one
+	// gets the lock, the pool may even have reused it for a different key.  This
+	// should loop 0-1 times for the VAST majority of cases.
 	for {
 		conn = a.connPool.getConnection(
 			key, !t.SYN && len(t.LayerPayload()) == 0, timestamp)
@@ -559,13 +585,22 @@ func (a *Assembler) AssembleWithTimestamp(netFlow gopacket.Flow, t *layers.TCP, 
 			return
 		}
 		conn.mu.Lock()
-		if !conn.closed {
+		if !conn.closed && conn.key == key {
 			break
 		}
 		conn.mu.Unlock()
 	}
 	if conn.lastSeen.Before(timestamp) {
 		conn.lastSeen = timestamp
+	}
+	// A SYN on a synchronized connection is answered with a challenge ACK
+	// and dropped by the receiver (RFC 5961): its payload is not stream data.
+	if t.SYN && conn.nextSeq != invalidSequence {
+		if *debugLog {
+			log.Printf("%v got SYN on established connection", key)
+		}
+		conn.mu.Unlock()
+		return
 	}
 	seq, bytes := Sequence(t.Seq), t.Payload
 	if conn.nextSeq == invalidSequence {
@@ -591,6 +626,12 @@ func (a *Assembler) AssembleWithTimestamp(netFlow gopacket.Flow, t *layers.TCP, 
 			log.Printf("%v gap in sequence numbers (%v, %v) diff %v, storing into connection", key, conn.nextSeq, seq, diff)
 		}
 		a.insertIntoConn(t, conn, timestamp)
+	} else if (t.RST && diff < 0) || (t.FIN && conn.nextSeq.Difference(seq.Add(len(bytes))) < 0) {
+		// The RST/FIN lies before nextSeq: the receiver drops such a
+		// segment as out of window, so it must not end the stream.
+		if *debugLog {
+			log.Printf("%v ignoring RST/FIN before nextSeq (%v, %v)", key, seq, conn.nextSeq)
+		}
 	} else {
 		bytes, conn.nextSeq = byteSpan(conn.nextSeq, seq, bytes)
 		if *debugLog {
@@ -664,6 +705,8 @@ func (p *StreamPool) remove(conn *connection) {
 	delete(p.conns, conn.key)
 	p.free = append(p.free, conn)
 	p.mu.Unlock()
+	// A parked connection must not keep its Stream alive.
+	conn.stream = nil
 }
 
 func (a *Assembler) closeConnection(conn *connection) {
@@ -716,14 +759,22 @@ func (a *Assembler) insertIntoConn(t *layers.TCP, conn *connection, ts time.Time
 	if conn.first != nil && conn.first.seq == conn.nextSeq {
 		panic("wtf")
 	}
+	// A RST that is not at nextSeq is dropped by the receiver (RFC 5961):
+	// never queue it as the end of the stream.
+	if t.RST {
+		if *debugLog {
+			log.Printf("%v ignoring out-of-order RST", conn.key)
+		}
+		return
+	}
 	p, p2, numPages := a.pagesFromTCP(t, ts)
 	prev, current := conn.traverseConn(Sequence(t.Seq))
 	conn.pushBetween(prev, current, p, p2)
 	conn.pages += numPages
 	if (a.MaxBufferedPagesPerConnection > 0 && conn.pages >= a.MaxBufferedPagesPerConnection) ||
-		(a.MaxBufferedPagesTotal > 0 && a.pc.used >= a.MaxBufferedPagesTotal) {
+		(a.MaxBufferedPagesTotal > 0 && int(a.pc.used.Load()) >= a.MaxBufferedPagesTotal) {
 		if *debugLog {
-			log.Printf("%v hit max buffer size: %+v, %v, %v", conn.key, a.AssemblerOptions, conn.pages, a.pc.used)
+			log.Printf("%v hit max buffer size: %+v, %v, %v", conn.key, a.AssemblerOptions, conn.pages, a.pc.used.Load())
 		}
 		a.addNextFromConn(conn)
 	}
@@ -754,7 +805,7 @@ func (a *Assembler) pagesFromTCP(t *layers.TCP, ts time.Time) (p, p2 *page, numP
 		current = current.next
 		numPages++
 	}
-	current.End = t.RST || t.FIN
+	current.End = t.FIN
 	return first, current, numPages
 }
 

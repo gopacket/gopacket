@@ -101,7 +101,96 @@ type TLSHandshakeRecord struct {
 	ClientKeyChange TLSHandshakeRecordClientKeyChange
 }
 
+const (
+	// tlsRecordHeaderLen is a record header: type (1), version (2), length (2).
+	tlsRecordHeaderLen = 5
+	// tlsHandshakeHeaderLen is a handshake message header: type (1), length (3).
+	tlsHandshakeHeaderLen = 4
+)
+
+// appendFragmentedClientHello handles a ClientHello that starts in body and
+// continues in the handshake records at the start of rest, all in the same
+// data:
+//
+//	[16 .. 00 40][01 00 00 81 ....] [16 .. 00 45][.... rest of hello]
+//	      body, fragment 1                 rest, fragment 2
+//
+// It appends one entry per record, the first holding the decoded message and
+// the others their header only, and returns the bytes taken from rest. It
+// returns 0, appending nothing, when body does not start such a message,
+// rest does not complete it, or the message does not decode: those inputs
+// keep the result they had before, so nothing that decoded starts failing.
+func (t *TLS) appendFragmentedClientHello(h TLSRecordHeader, body, rest []byte) int {
+	msg, continuation := fragmentedClientHello(body, rest)
+	if msg == nil {
+		return 0
+	}
+
+	// The attempt must leave no trace, feedback included, when it fails.
+	r := TLSHandshakeRecord{TLSRecordHeader: h}
+	if err := r.ClientHello.decodeFromBytes(msg, gopacket.NilDecodeFeedback); err != nil {
+		return 0
+	}
+
+	t.Handshake = append(t.Handshake, r)
+	taken := 0
+	for _, ch := range continuation {
+		t.Handshake = append(t.Handshake, TLSHandshakeRecord{TLSRecordHeader: ch})
+		taken += tlsRecordHeaderLen + int(ch.Length)
+	}
+	return taken
+}
+
+// fragmentedClientHello reassembles, into a new buffer, a ClientHello that
+// body starts and the handshake records at the start of rest complete. It
+// returns nil when body holds no such message or rest does not complete it.
+func fragmentedClientHello(body, rest []byte) ([]byte, []TLSRecordHeader) {
+	if len(body) < tlsHandshakeHeaderLen || body[0] != TLSHandshakeClientHello {
+		return nil, nil
+	}
+	need := tlsHandshakeHeaderLen + (int(body[1])<<16 | int(body[2])<<8 | int(body[3]))
+
+	// A message that fits its record is not fragmented; one longer than the
+	// data cannot be completed here, and is not worth a buffer.
+	if need <= len(body) || need > len(body)+len(rest) {
+		return nil, nil
+	}
+
+	msg := append(make([]byte, 0, need), body...)
+	var continuation []TLSRecordHeader
+	for len(msg) < need {
+		if len(rest) < tlsRecordHeaderLen || TLSType(rest[0]) != TLSHandshake {
+			return nil, nil
+		}
+		h := TLSRecordHeader{
+			ContentType: TLSType(rest[0]),
+			Version:     TLSVersion(binary.BigEndian.Uint16(rest[1:3])),
+			Length:      binary.BigEndian.Uint16(rest[3:5]),
+		}
+		end := tlsRecordHeaderLen + int(h.Length)
+		if len(rest) < end {
+			return nil, nil
+		}
+
+		msg = append(msg, rest[tlsRecordHeaderLen:end]...)
+		rest = rest[end:]
+		continuation = append(continuation, h)
+	}
+
+	// The last fragment may carry the start of the next message too.
+	return msg[:need], continuation
+}
+
 func (t *TLSHandshakeRecordClientHello) decodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+	// data is exactly the body of one handshake record (see decodeTLSRecords).
+	// Never look past len(data): the backing array may hold the next record,
+	// the rest of the frame, or a previous packet in a reused capture buffer.
+
+	// Fixed prefix: type(1) + length(3) + version(2) + random(32) + sessionIDLen(1).
+	if len(data) < 39 {
+		df.SetTruncated()
+		return errors.New("TLS ClientHello too short")
+	}
 	t.HandshakeType = data[0]
 	d := make([]byte, 4)
 	for k, v := range data[1:4] {
@@ -111,23 +200,50 @@ func (t *TLSHandshakeRecordClientHello) decodeFromBytes(data []byte, df gopacket
 	t.ProtocolVersion = TLSVersion(binary.BigEndian.Uint16(data[4:6]))
 	t.Random = data[6:38]
 	t.SessionIDLength = data[38]
-	t.SessionID = data[39 : 39+t.SessionIDLength]
-	t.CipherSuitsLength = binary.BigEndian.Uint16(data[39+t.SessionIDLength : 39+t.SessionIDLength+2])
-	t.CipherSuits = data[39+t.SessionIDLength+2 : (39 + uint16(t.SessionIDLength) + 2 + t.CipherSuitsLength)]
-	t.CompressionMethodsLength = data[(39 + uint16(t.SessionIDLength) + 2 + t.CipherSuitsLength)]
-	t.CompressionMethods = data[(39+uint16(t.SessionIDLength)+2+t.CipherSuitsLength)+1 : (39+uint16(t.SessionIDLength)+2+t.CipherSuitsLength)+1+uint16(t.CompressionMethodsLength)]
-	t.ExtensionsLength = binary.BigEndian.Uint16(data[(39+uint16(t.SessionIDLength)+2+t.CipherSuitsLength)+1+uint16(t.CompressionMethodsLength) : (39+uint16(t.SessionIDLength)+2+t.CipherSuitsLength)+1+uint16(t.CompressionMethodsLength)+2])
+
+	// All subsequent offsets are computed in int to avoid uint16 overflow,
+	// and each variable-length field is bounds-checked before it is read.
+	pos := 39 + int(t.SessionIDLength)
+	if len(data) < pos+2 {
+		df.SetTruncated()
+		return errors.New("TLS ClientHello truncated in session ID")
+	}
+	t.SessionID = data[39:pos]
+	t.CipherSuitsLength = binary.BigEndian.Uint16(data[pos : pos+2])
+	pos += 2
+
+	if len(data) < pos+int(t.CipherSuitsLength)+1 {
+		df.SetTruncated()
+		return errors.New("TLS ClientHello truncated in cipher suites")
+	}
+	t.CipherSuits = data[pos : pos+int(t.CipherSuitsLength)]
+	pos += int(t.CipherSuitsLength)
+	t.CompressionMethodsLength = data[pos]
+	pos++
+
+	if len(data) < pos+int(t.CompressionMethodsLength)+2 {
+		df.SetTruncated()
+		return errors.New("TLS ClientHello truncated in compression methods")
+	}
+	t.CompressionMethods = data[pos : pos+int(t.CompressionMethodsLength)]
+	pos += int(t.CompressionMethodsLength)
+	t.ExtensionsLength = binary.BigEndian.Uint16(data[pos : pos+2])
+	pos += 2
 
 	// extract extension data
-	data = data[((39 + uint16(t.SessionIDLength) + 2 + t.CipherSuitsLength) + 1 + uint16(t.CompressionMethodsLength) + 2) : ((39+uint16(t.SessionIDLength)+2+t.CipherSuitsLength)+1+uint16(t.CompressionMethodsLength)+2)+t.ExtensionsLength]
+	if len(data) < pos+int(t.ExtensionsLength) {
+		df.SetTruncated()
+		return errors.New("TLS ClientHello truncated in extensions")
+	}
+	data = data[pos : pos+int(t.ExtensionsLength)]
 	t.Extensions = data
 	for len(data) > 0 {
 		if len(data) < 4 {
 			break
 		}
 		extensionType := binary.BigEndian.Uint16(data[:2])
-		length := binary.BigEndian.Uint16(data[2:4])
-		if len(data) < 4+int(length) {
+		length := int(binary.BigEndian.Uint16(data[2:4]))
+		if len(data) < 4+length {
 			break
 		}
 		switch TLSExtension(extensionType) {
@@ -136,8 +252,8 @@ func (t *TLSHandshakeRecordClientHello) decodeFromBytes(data []byte, df gopacket
 				serverNameExtensionLength := binary.BigEndian.Uint16(data[4:6])
 				entryType := data[6]
 				if serverNameExtensionLength > 0 && entryType == 0 && len(data) > 8 { // 0 = DNS hostname
-					hostnameLength := binary.BigEndian.Uint16(data[7:9])
-					if len(data) > int(8+hostnameLength) {
+					hostnameLength := int(binary.BigEndian.Uint16(data[7:9]))
+					if len(data) >= 9+hostnameLength {
 						t.SNI = data[9 : 9+hostnameLength]
 					}
 				}
@@ -193,10 +309,14 @@ func (t *TLSHandshakeRecord) decodeFromBytes(h TLSRecordHeader, data []byte, df 
 	if t.isEncryptedHandshakeMessage(h, data) {
 		return nil
 	}
+	if len(data) < 1 {
+		df.SetTruncated()
+		return errors.New("TLS handshake record too short")
+	}
 	handshakeType := data[0]
 	switch handshakeType {
 	case TLSHandshakeClientHello:
-		t.ClientHello.decodeFromBytes(data, df)
+		return t.ClientHello.decodeFromBytes(data, df)
 	case TLSHandshakeClientKeyExchange:
 		t.ClientKeyChange.decodeFromBytes(data, df)
 	default:

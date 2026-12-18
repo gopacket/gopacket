@@ -7,6 +7,7 @@
 package layers
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -169,8 +170,76 @@ func TestIGMPv3MembershipReport2Records(t *testing.T) {
 	}
 }
 
+// TestIGMPv3DecodeFromBytesReuse checks that a reused IGMP layer, as in a
+// DecodingLayerParser, does not accumulate records across packets.
+func TestIGMPv3DecodeFromBytesReuse(t *testing.T) {
+	var igmp IGMP
+	query := igmp3v3MembershipQueryPacket[38:]
+	report := igmpv3MembershipReport2Records[38:]
+	for n := 0; n < 3; n++ {
+		if err := igmp.DecodeFromBytes(query, gopacket.NilDecodeFeedback); err != nil {
+			t.Fatal("Failed to decode query:", err)
+		}
+		if err := igmp.DecodeFromBytes(report, gopacket.NilDecodeFeedback); err != nil {
+			t.Fatal("Failed to decode report:", err)
+		}
+		if len(igmp.GroupRecords) != 2 {
+			t.Fatalf("Expected 2 group records after decode %d, got %d", n, len(igmp.GroupRecords))
+		}
+		if len(igmp.SourceAddresses) != 0 || igmp.GroupAddress != nil {
+			t.Fatal("Query state leaked into report decode")
+		}
+	}
+}
+
+// TestIGMPv3DecodeFromBytesKeptRecords checks that decoding into a reused
+// IGMP leaves the group records a caller kept from the previous decode as
+// they were.
+func TestIGMPv3DecodeFromBytesKeptRecords(t *testing.T) {
+	var igmp IGMP
+	report := igmpv3MembershipReport2Records[38:]
+	if err := igmp.DecodeFromBytes(report, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal("Failed to decode report:", err)
+	}
+	kept := igmp.GroupRecords
+	want := append([]IGMPv3GroupRecord(nil), kept...)
+
+	other := append([]byte(nil), report...)
+	other[8] ^= 0xff // record type of the first group record
+	if err := igmp.DecodeFromBytes(other, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal("Failed to decode report:", err)
+	}
+	if !reflect.DeepEqual(kept, want) {
+		t.Errorf("Kept group records changed by the next decode:\ngot  %+v\nwant %+v", kept, want)
+	}
+}
+
 func BenchmarkDecodeigmpv3MembershipReport2Records(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		gopacket.NewPacket(igmpv3MembershipReport2Records, LinkTypeEthernet, gopacket.NoCopy)
+	}
+}
+
+// TestIGMPv3MembershipReportAuxData steps over the auxiliary data of a group
+// record (RFC 3376 4.2.6) instead of decoding it as the next record.
+func TestIGMPv3MembershipReportAuxData(t *testing.T) {
+	data := []byte{
+		0x22, 0x00, 0xbf, 0x6e, 0x00, 0x00, 0x00, 0x02, // report, 2 records
+		0x04, 0x02, 0x00, 0x00, 0xef, 0x01, 0x01, 0x01, // record 1, aux data len 2
+		0x04, 0x00, 0x00, 0x00, 0xef, 0x02, 0x02, 0x02, // 8 bytes of aux data
+		0x04, 0x00, 0x00, 0x00, 0xef, 0x42, 0x42, 0x42, // record 2
+	}
+	igmp := &IGMP{}
+	if err := igmp.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"239.1.1.1", "239.66.66.66"}
+	if len(igmp.GroupRecords) != len(want) {
+		t.Fatalf("got %d group records, want %d", len(igmp.GroupRecords), len(want))
+	}
+	for i, w := range want {
+		if got := igmp.GroupRecords[i].MulticastAddress.String(); got != w {
+			t.Errorf("record %d: got %s, want %s", i, got, w)
+		}
 	}
 }

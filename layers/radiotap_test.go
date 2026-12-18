@@ -6,6 +6,8 @@
 package layers
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"testing"
 
@@ -269,5 +271,253 @@ func TestSerializeRadioTapRoundTrip(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// radiotapHeader builds a RadioTap header from its present words and the
+// fields that follow them.
+func radiotapHeader(present []RadioTapPresent, fields []byte) []byte {
+	data := []byte{0, 0, 0, 0}
+	for _, p := range present {
+		data = binary.LittleEndian.AppendUint32(data, uint32(p))
+	}
+	data = append(data, fields...)
+	binary.LittleEndian.PutUint16(data[2:], uint16(len(data)))
+	return data
+}
+
+// Headers longer than the 1024 bytes SerializeTo starts with must serialize
+// back to the bytes they were decoded from.
+func TestSerializeRadioTapLongHeader(t *testing.T) {
+	const radioTapNamespaceMaxLength = 128
+
+	// 256 present words, the last one holding a Rate past the 1024th byte
+	manyPresent := make([]RadioTapPresent, 256)
+	for i := range manyPresent[:255] {
+		manyPresent[i] = RadioTapPresentEXT
+	}
+	manyPresent[0] |= RadioTapPresentRate
+
+	// two vendor namespaces, the first one ends past 1024 bytes
+	vendor := RadioTapPresentEXT | RadioTapPresentVendorNamespace
+	vendorFields := append([]byte{1, 2, 3, 0, 4, 0, 0x4c, 0x04}, bytes.Repeat([]byte{0xaa}, 1100)...)
+	vendorFields = append(vendorFields, 1, 2, 3, 0, 5, 0, 2, 0, 0xbb, 0xbb)
+
+	// 16 RadioTap namespaces with every field, a Rate in between moves their alignment
+	all := RadioTapPresentHEMU - 1
+	var fullPresent []RadioTapPresent
+	for i := 0; i < 16; i++ {
+		fullPresent = append(fullPresent, all, RadioTapPresentRate)
+	}
+	for i := range fullPresent[:31] {
+		fullPresent[i] |= RadioTapPresentEXT | RadioTapPresentRadioTapNamespace
+	}
+
+	for name, data := range map[string][]byte{
+		"present": radiotapHeader(manyPresent, []byte{2}),
+		"vendor":  radiotapHeader([]RadioTapPresent{vendor, vendor, 0}, vendorFields),
+		"full":    radiotapHeader(fullPresent, make([]byte, 16*(radioTapNamespaceMaxLength+1))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rt RadioTap
+			if err := rt.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+				t.Fatal("Failed to decode packet:", err)
+			}
+			// leave something behind in the buffer that must not end up in the header
+			buf := gopacket.NewSerializeBuffer()
+			dirt, _ := buf.PrependBytes(len(data))
+			copy(dirt, bytes.Repeat([]byte{0xff}, len(dirt)))
+			buf.Clear()
+			if err := rt.SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
+				t.Fatal("Failed to serialize RadioTap layer:", err)
+			}
+			serialized := buf.Bytes()
+			if name == "full" {
+				// the zero fields above are longer than what the namespaces take
+				if len(serialized) <= 1024 {
+					t.Fatalf("Expected a header longer than 1024 bytes, got %d", len(serialized))
+				}
+				data = data[:len(serialized)]
+			}
+			if !bytes.Equal(serialized, data) {
+				t.Errorf("Serialized RadioTap header differs from the decoded one:\ngot  %x\nwant %x", serialized, data)
+			}
+		})
+	}
+}
+
+// A header that does not fit the 16-bit length field is an error, not a panic.
+func TestSerializeRadioTapTooLong(t *testing.T) {
+	vendor := RadioTapPresentEXT | RadioTapPresentVendorNamespace
+	for name, rt := range map[string]RadioTap{
+		"present": {
+			Present:        make([]RadioTapPresent, 16384),
+			RadioTapValues: make([]RadioTapNamespace, 1),
+		},
+		"vendor": {
+			Present:        []RadioTapPresent{vendor, vendor, 0},
+			RadioTapValues: make([]RadioTapNamespace, 1),
+			VendorValues: []VendorNamespace{
+				{OUI: []uint8{1, 2, 3}, SkipLength: 0xffff},
+				{OUI: []uint8{1, 2, 3}, SkipLength: 0xffff},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := rt.SerializeTo(gopacket.NewSerializeBuffer(), gopacket.SerializeOptions{FixLengths: true}); err == nil {
+				t.Error("Expected an error for a RadioTap header that does not fit its length field")
+			}
+		})
+	}
+}
+
+// TestRadioTapTruncatedFields cuts a header short at every position behind its
+// present words. The fields these announce no longer fit then, which has to be
+// an error instead of a read behind the end of the data.
+func TestRadioTapTruncatedFields(t *testing.T) {
+	fields := RadioTapPresentHEMU - 1 // every field up to and including HE
+	rt := RadioTap{
+		Present: []RadioTapPresent{
+			fields | RadioTapPresentRadioTapNamespace | RadioTapPresentEXT,
+			fields | RadioTapPresentVendorNamespace | RadioTapPresentEXT,
+			0,
+		},
+		RadioTapValues: make([]RadioTapNamespace, 2),
+		VendorValues:   []VendorNamespace{{OUI: []uint8{1, 2, 3}, SkipLength: 4, Contents: []uint8{4, 5, 6, 7}}},
+	}
+	buf := gopacket.NewSerializeBuffer()
+	if err := rt.SerializeTo(buf, gopacket.SerializeOptions{FixLengths: true}); err != nil {
+		t.Fatal("Failed to serialize RadioTap layer:", err)
+	}
+	header := buf.Bytes()
+	if err := (&RadioTap{}).DecodeFromBytes(header, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal("Failed to decode the whole header:", err)
+	}
+
+	for n := 4 + 4*len(rt.Present); n < len(header); n++ {
+		if err := (&RadioTap{}).DecodeFromBytes(header[:n:n], gopacket.NilDecodeFeedback); err == nil {
+			t.Errorf("Expected an error for the first %d of %d bytes", n, len(header))
+		}
+		// The capacity of a record in a reused read buffer exceeds its length.
+		if err := (&RadioTap{}).DecodeFromBytes(header[:n], gopacket.NilDecodeFeedback); err == nil {
+			t.Errorf("Expected an error for the first %d of %d bytes with spare capacity", n, len(header))
+		}
+	}
+}
+
+// TestRadioTapVendorSkipLengthWrap has a vendor namespace whose contents end
+// inside the data, but behind the last offset a uint16 can hold, so that
+// offset+SkipLength wraps.
+func TestRadioTapVendorSkipLengthWrap(t *testing.T) {
+	data := make([]byte, 1<<16+32)
+	binary.LittleEndian.PutUint32(data[4:], uint32(RadioTapPresentVendorNamespace|RadioTapPresentEXT))
+	binary.LittleEndian.PutUint16(data[18:], 0xffff) // SkipLength
+	if err := (&RadioTap{}).DecodeFromBytes(data, gopacket.NilDecodeFeedback); err == nil {
+		t.Error("Expected an error for a vendor namespace that ends at offset 0x10013")
+	}
+}
+
+// TestRadioTapDatapadShortPayload cuts a QoS data frame whose 802.11 header is
+// padded to 28 bytes (Datapad flag set) at every length. The padding is only
+// removed when it was captured; shorter frames are passed on unchanged.
+func TestRadioTapDatapadShortPayload(t *testing.T) {
+	header := []byte{0x00, 0x00, 0x09, 0x00, 0x02, 0x00, 0x00, 0x00, 0x20} // Flags present, Flags = Datapad
+	dot11 := []byte{
+		0x88, 0x01, 0x30, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0xaa, 0x02, 0x00, 0x00, 0x00, 0x00, 0xbb,
+		0x02, 0x00, 0x00, 0x00, 0x00, 0xcc, 0x10, 0x00, 0x00, 0x00, // QoS data header
+		0x00, 0x00, // padding
+		0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00, // LLC, SNAP
+	}
+	for n := 0; n <= len(dot11); n++ {
+		data := append(append([]byte{}, header...), dot11[:n]...)
+		var rt RadioTap
+		if err := rt.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+			t.Fatalf("%d bytes of 802.11: %v", n, err)
+		}
+		want := n + 4 // no FCS flag, so a checksum is appended
+		if n >= 28 {
+			want -= 2 // padding removed
+		}
+		if len(rt.Payload) != want {
+			t.Errorf("%d bytes of 802.11: got %d bytes of payload, want %d", n, len(rt.Payload), want)
+		}
+	}
+}
+
+// TestRadioTapPresentBitmapNeverEnds checks that a chain of it_present words
+// which all have the EXT bit set is rejected when it runs into the end of the
+// data, also where offset+4 no longer fits into a uint16.
+func TestRadioTapPresentBitmapNeverEnds(t *testing.T) {
+	for _, size := range []int{65531, 65532, 65535, 65536, 65536 + 64} {
+		data := make([]byte, size)
+		data[2], data[3] = 0xff, 0xff
+		for i := 7; i < size; i += 4 {
+			data[i] = 0x80
+		}
+		if err := (&RadioTap{}).DecodeFromBytes(data, gopacket.NilDecodeFeedback); err == nil {
+			t.Errorf("Expected an error for %d bytes of present bitmap", size)
+		}
+	}
+}
+
+// TestRadioTapLargeData checks that the length of the data is not cut down to
+// 16 bits, which shortened the header of anything larger than 64 KiB.
+func TestRadioTapLargeData(t *testing.T) {
+	for _, size := range []int{65535, 65536, 65536 + 8} {
+		data := make([]byte, size)
+		copy(data, testPacketRadiotap0)
+		var rt RadioTap
+		if err := rt.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+			t.Errorf("Failed to decode %d bytes: %v", size, err)
+			continue
+		}
+		if rt.Length != 18 || len(rt.Contents) != 18 {
+			t.Errorf("Expected an 18 byte header in %d bytes, got Length %d and %d bytes", size, rt.Length, len(rt.Contents))
+		}
+	}
+}
+
+// TestRadioTapTimestampTruncated cuts a header inside its 12 byte Timestamp
+// field. The field is skipped without being read, but the check has to
+// cover it so the offset never passes the end of the data.
+func TestRadioTapTimestampTruncated(t *testing.T) {
+	data := make([]byte, 8+4)
+	binary.LittleEndian.PutUint16(data[2:], uint16(len(data)))
+	binary.LittleEndian.PutUint32(data[4:], uint32(RadioTapPresentTimestamp))
+	if err := (&RadioTap{}).DecodeFromBytes(data, gopacket.NilDecodeFeedback); err == nil {
+		t.Error("Expected an error for a header cut inside the Timestamp field")
+	}
+}
+
+// TestRadioTapDatapadAddress4 strips the driver padding after a 4-address
+// data header, not two bytes out of Address4.
+func TestRadioTapDatapadAddress4(t *testing.T) {
+	data := []byte{
+		0x00, 0x00, 0x09, 0x00, 0x02, 0x00, 0x00, 0x00, 0x20, // radiotap, Flags = Datapad
+		0x08, 0x03, 0x30, 0x00, // data frame, ToDS|FromDS
+		0x02, 0x00, 0x00, 0x00, 0x00, 0xa1,
+		0x02, 0x00, 0x00, 0x00, 0x00, 0xa2,
+		0x02, 0x00, 0x00, 0x00, 0x00, 0xa3,
+		0x10, 0x00,
+		0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, // Address4
+		0x00, 0x00, // padding
+		0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00,
+		0x45, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x40, 0x11, 0x00, 0x00,
+		0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00, 0x00, 0x02,
+		0x9c, 0x40, 0x9c, 0x41, 0x00, 0x0c, 0x00, 0x00, 'd', 'a', 't', 'a',
+	}
+	p := gopacket.NewPacket(data, LayerTypeRadioTap, gopacket.Default)
+	if p.ErrorLayer() != nil {
+		t.Fatal(p.ErrorLayer().Error())
+	}
+	dot11, ok := p.Layer(LayerTypeDot11).(*Dot11)
+	if !ok {
+		t.Fatal("no Dot11 layer")
+	}
+	if got, want := dot11.Address4.String(), "0a:0b:0c:0d:0e:0f"; got != want {
+		t.Errorf("Address4 = %s, want %s", got, want)
+	}
+	if p.Layer(LayerTypeUDP) == nil {
+		t.Error("no UDP layer")
 	}
 }

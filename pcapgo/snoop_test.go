@@ -140,6 +140,64 @@ func TestBigPacketData(t *testing.T) {
 	buf[18] = 0x00
 }
 
+func TestTruncatedPacketData(t *testing.T) {
+	buf, handle, err := OpenHandlePack()
+	equalNil(t, err)
+	// increase OriginalLen only: the packet was truncated on capture, the
+	// record still holds IncludedLen bytes plus the pad
+	buf[18] = 0x11
+	data, ci, err := handle.ReadPacketData()
+	equalNil(t, err)
+	equal(t, ci.CaptureLength, 42)
+	equal(t, ci.Length, 0x112A)
+	equal(t, len(data), 42)
+	_, _, err = handle.ReadPacketData()
+	equalError(t, err, fmt.Errorf("EOF"))
+	buf[18] = 0x00
+}
+
+// A record cut to 1 of 100 bytes (28 byte record: header, 1 byte, 3 pad)
+// has its pad computed from the included length, not the original one,
+// or the zero copy buffer gets a negative length.
+func TestTruncatedPacketDataZeroCopy(t *testing.T) {
+	buf, handle, err := OpenHandlePack()
+	equalNil(t, err)
+	copy(buf[16:28], []byte{0, 0, 0, 100, 0, 0, 0, 1, 0, 0, 0, 28})
+	data, ci, err := handle.ZeroCopyReadPacketData()
+	equalNil(t, err)
+	equal(t, ci.CaptureLength, 1)
+	equal(t, ci.Length, 100)
+	equal(t, len(data), 1)
+}
+
+func TestBadRecordLength(t *testing.T) {
+	buf, handle, err := OpenHandlePack()
+	equalNil(t, err)
+	// PacketRecordLen smaller than header + IncludedLen
+	buf[27] = 0x2A
+	_, _, err = handle.ReadPacketData()
+	if err == nil {
+		t.Fatal("expected invalid record length")
+	}
+	buf[27] = 0x44
+
+	buf, handle, err = OpenHandlePack()
+	equalNil(t, err)
+	// PacketRecordLen far larger than the data that follows
+	buf[24] = 0xff
+	buf[25] = 0xff
+	buf[26] = 0xff
+	buf[27] = 0xff
+	_, _, err = handle.ZeroCopyReadPacketData()
+	if err == nil {
+		t.Fatal("expected invalid record length")
+	}
+	buf[24] = 0x00
+	buf[25] = 0x00
+	buf[26] = 0x00
+	buf[27] = 0x44
+}
+
 func TestLinkType(t *testing.T) {
 	_, handle, err := OpenHandlePack()
 	equalNil(t, err)

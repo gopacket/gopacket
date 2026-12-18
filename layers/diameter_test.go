@@ -1,9 +1,10 @@
 package layers
 
 import (
-	"encoding/hex"
+	"bytes"
 	"testing"
 
+	"encoding/hex"
 	"github.com/gopacket/gopacket"
 )
 
@@ -484,6 +485,65 @@ func TestDiameter3GPPVendorAVP(t *testing.T) {
 	}
 }
 
+// TestDiameterVendorAVPLengthUnderflow checks that a vendor AVP whose declared
+// 24-bit Length (8..11) is smaller than the 12-byte vendor header is rejected
+// before the dataLength subtraction, rather than underflowing the uint32 and
+// requesting a ~4 GiB allocation in make([]byte, dataLength). The AVP loop in
+// DecodeFromBytes stops at the first undecodable AVP, so the observable effect
+// of the fix is that the malicious AVP is dropped (no oversized Data buffer is
+// ever allocated) instead of the decoder attempting the huge make.
+func TestDiameterVendorAVPLengthUnderflow(t *testing.T) {
+	for _, avpLen := range []byte{0x08, 0x09, 0x0a, 0x0b} {
+		// 20-byte Diameter base header + a 12-byte vendor AVP whose Length
+		// field is avpLen (< 12). Total message length is 32 bytes.
+		data := []byte{
+			0x01, 0x00, 0x00, 0x20, // Version, Length (32)
+			0x80, 0x00, 0x01, 0x01, // Flags: Request, Command Code (257)
+			0x00, 0x00, 0x00, 0x00, // Application ID
+			0x00, 0x00, 0x00, 0x01, // Hop-by-Hop ID
+			0x00, 0x00, 0x00, 0x01, // End-to-End ID
+			// Vendor AVP
+			0x00, 0x00, 0x00, 0x01, // AVP Code: 1
+			0x80, 0x00, 0x00, avpLen, // Flags: Vendor, Length: avpLen (< 12)
+			0x00, 0x00, 0x00, 0x00, // Vendor ID
+		}
+
+		// The decoder must reject this AVP. The whole message decodes without
+		// crashing and yields no AVPs; in particular no AVP carries a buffer
+		// larger than the input (which is what the underflow would produce).
+		layer := &Diameter{}
+		if err := layer.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+			t.Fatalf("avpLen=%d: unexpected message-level decode error: %v", avpLen, err)
+		}
+		if len(layer.AVPs) != 0 {
+			t.Errorf("avpLen=%d: expected the underflowing vendor AVP to be rejected (0 AVPs), got %d", avpLen, len(layer.AVPs))
+		}
+		for _, avp := range layer.AVPs {
+			if len(avp.Data) > len(data) {
+				t.Errorf("avpLen=%d: AVP Data length %d exceeds input length %d (underflow not rejected)", avpLen, len(avp.Data), len(data))
+			}
+		}
+
+		// The recovering NewPacket path must also stay alive and not panic.
+		_ = gopacket.NewPacket(data, LayerTypeDiameter, gopacket.Default)
+	}
+
+	// Direct unit check on the decoder: an underflowing vendor AVP returns a
+	// non-nil error and never an oversized Data buffer.
+	rawAVP := []byte{
+		0x00, 0x00, 0x00, 0x01, // AVP Code: 1
+		0x80, 0x00, 0x00, 0x08, // Flags: Vendor, Length: 8 (< 12 vendor header)
+		0x00, 0x00, 0x00, 0x00, // Vendor ID
+	}
+	avp, _, err := decodeDiameterAVP(rawAVP)
+	if err == nil {
+		t.Fatalf("decodeDiameterAVP: expected an error for vendor AVP with Length 8 < header size 12, got nil")
+	}
+	if len(avp.Data) > len(rawAVP) {
+		t.Errorf("decodeDiameterAVP: returned Data length %d exceeds input length %d (underflow not rejected)", len(avp.Data), len(rawAVP))
+	}
+}
+
 // Benchmark Diameter decoding
 func BenchmarkDiameterDecoding(b *testing.B) {
 	data := []byte{
@@ -505,5 +565,91 @@ func BenchmarkDiameterDecoding(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		gopacket.NewPacket(data, LayerTypeDiameter, gopacket.NoCopy)
+	}
+}
+
+// TestDiameterUnpaddedLastAVP keeps an AVP whose padding is absent because
+// it is the last thing in its container: RFC 6733 does not count the padding
+// in AVP Length.
+func TestDiameterUnpaddedLastAVP(t *testing.T) {
+	proxyInfo := []byte{
+		0x00, 0x00, 0x01, 0x1c, 0x40, 0x00, 0x00, 0x21, // Proxy-Info, length 33
+		0x00, 0x00, 0x01, 0x18, 0x40, 0x00, 0x00, 0x0b, 0x61, 0x2e, 0x62, 0x00, // Proxy-Host "a.b"
+		0x00, 0x00, 0x00, 0x21, 0x40, 0x00, 0x00, 0x0d, 0x68, 0x6f, 0x70, 0x2d, 0x37, // Proxy-State "hop-7"
+		0x00, 0x00, 0x00, // padding of Proxy-Info
+	}
+	userName := []byte{0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x0d, 0x61, 0x6c, 0x69, 0x63, 0x65}
+	header := []byte{0x01, 0x00, 0x00, 0x45, 0x80, 0x00, 0x01, 0x3e, 0x01, 0x00, 0x00, 0x23, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02}
+	data := append(append(header, proxyInfo...), userName...)
+
+	p := gopacket.NewPacket(data, LayerTypeDiameter, gopacket.Default)
+	if p.ErrorLayer() != nil {
+		t.Fatal(p.ErrorLayer().Error())
+	}
+	if p.Metadata().Truncated {
+		t.Error("packet marked truncated")
+	}
+	d, ok := p.Layer(LayerTypeDiameter).(*Diameter)
+	if !ok {
+		t.Fatal("no Diameter layer")
+	}
+	if len(d.AVPs) != 2 {
+		t.Fatalf("got %d AVPs, want 2 (Proxy-Info, User-Name)", len(d.AVPs))
+	}
+	if got := len(d.AVPs[0].GroupedAVPs); got != 2 {
+		t.Errorf("Proxy-Info has %d members, want 2", got)
+	}
+
+	// An AVP that really lacks bytes counted by its length is still an error.
+	if _, err := ParseDiameterAVPs(userName[:12]); err == nil {
+		t.Error("short AVP decoded without error")
+	}
+}
+
+// TestDiameterTrailingMessage checks that the bytes following the first message
+// in a buffer (the next message, when several share one TCP segment) are handed
+// on as the layer's payload instead of being dropped.
+func TestDiameterTrailingMessage(t *testing.T) {
+	data := []byte{
+		// Device-Watchdog-Request
+		0x01, 0x00, 0x00, 0x14, // Version, Length (20)
+		0x80, 0x00, 0x01, 0x18, // Flags: Request, Command Code (280)
+		0x00, 0x00, 0x00, 0x00, // Application ID
+		0x00, 0x00, 0x00, 0x01, // Hop-by-Hop ID
+		0x00, 0x00, 0x00, 0x01, // End-to-End ID
+		// Cancel-Location-Request
+		0x01, 0x00, 0x00, 0x14, // Version, Length (20)
+		0xc0, 0x00, 0x01, 0x3d, // Flags: Request, Proxiable, Command Code (317)
+		0x01, 0x00, 0x00, 0x23, // Application ID (S6a)
+		0x00, 0x00, 0x00, 0x02, // Hop-by-Hop ID
+		0x00, 0x00, 0x00, 0x02, // End-to-End ID
+	}
+
+	p := gopacket.NewPacket(data, LayerTypeDiameter, gopacket.Default)
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode Diameter:", p.ErrorLayer().Error())
+	}
+	checkLayers(p, []gopacket.LayerType{LayerTypeDiameter, gopacket.LayerTypePayload}, t)
+
+	first := p.Layer(LayerTypeDiameter).(*Diameter)
+	if first.CommandCode != 280 {
+		t.Errorf("Expected command code 280, got %d", first.CommandCode)
+	}
+	if !bytes.Equal(first.LayerContents(), data[:20]) {
+		t.Errorf("Expected contents %x, got %x", data[:20], first.LayerContents())
+	}
+	if !bytes.Equal(first.LayerPayload(), data[20:]) {
+		t.Errorf("Expected payload %x, got %x", data[20:], first.LayerPayload())
+	}
+
+	second := &Diameter{}
+	if err := second.DecodeFromBytes(first.LayerPayload(), gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal("Failed to decode trailing Diameter message:", err)
+	}
+	if second.CommandCode != 317 {
+		t.Errorf("Expected command code 317, got %d", second.CommandCode)
+	}
+	if len(second.LayerPayload()) != 0 {
+		t.Errorf("Expected no payload after the last message, got %x", second.LayerPayload())
 	}
 }

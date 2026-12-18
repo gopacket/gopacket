@@ -6,6 +6,8 @@
 package layers
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net"
 	"reflect"
 	"testing"
@@ -1875,6 +1877,72 @@ func TestDecodeAppResourcesOvsdbCounter(t *testing.T) {
 	}
 }
 
+// sflowFrame wraps an sFlow datagram in Ethernet, IPv4 and UDP headers to port 6343.
+func sflowFrame(datagram []byte) []byte {
+	eth := []byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0x08, 0x00}
+	ip := []byte{0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2}
+	binary.BigEndian.PutUint16(ip[2:4], uint16(20+8+len(datagram)))
+	udp := make([]byte, 8)
+	binary.BigEndian.PutUint16(udp[0:2], 6343)
+	binary.BigEndian.PutUint16(udp[2:4], 6343)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(8+len(datagram)))
+	return bytes.Join([][]byte{eth, ip, udp, datagram}, nil)
+}
+
+// sflowSampling returns an sFlow datagram with one raw packet record holding frame.
+func sflowSampling(frame []byte) []byte {
+	padded := (len(frame) + 3) &^ 3
+	var data []byte
+	for _, v := range []int{
+		5, 1, 0x0a000001, 0, 1, 1, 1, // datagram with one sample
+		1, 32 + 24 + padded, 1, 0, 1, 1, 0, 0, 0, 1, // flow sample with one record
+		1, 16 + padded, 1, len(frame), 0, len(frame), // raw packet record
+	} {
+		data = binary.BigEndian.AppendUint32(data, uint32(v))
+	}
+	data = append(data, frame...)
+	return append(data, make([]byte, padded-len(frame))...)
+}
+
+// sampledHeader returns the sampled packet of the first record of d.
+func sampledHeader(d *SFlowDatagram) gopacket.Packet {
+	return d.FlowSamples[0].Records[0].(SFlowRawPacketFlowRecord).Header
+}
+
+// TestDecodeSampledSFlow checks that sampled sFlow traffic is decoded as
+// sFlow, but only maxSampledSFlowDepth levels deep: each level decodes a
+// copy of the one above, so unbounded nesting multiplies memory.
+func TestDecodeSampledSFlow(t *testing.T) {
+	p := gopacket.NewPacket(sflowSampling(SFlowTestPacket1), LayerTypeSFlow, gopacket.Default)
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+	}
+	header := sampledHeader(p.ApplicationLayer().(*SFlowDatagram))
+	checkLayers(header, []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv4, LayerTypeUDP, LayerTypeSFlow}, t)
+
+	const nesting = 10
+	frame := SFlowTestPacket1
+	for i := 0; i < nesting; i++ {
+		frame = sflowFrame(sflowSampling(frame))
+	}
+	p = gopacket.NewPacket(frame, LayerTypeEthernet, gopacket.Default)
+
+	depth := 0
+	for {
+		sflow, ok := p.Layer(LayerTypeSFlow).(*SFlowDatagram)
+		if !ok {
+			break
+		}
+		p = sampledHeader(sflow)
+		depth++
+	}
+	// the outermost datagram plus maxSampledSFlowDepth sampled ones
+	if depth != maxSampledSFlowDepth+1 {
+		t.Fatalf("decoded %d nested sFlow datagrams, want %d", depth, maxSampledSFlowDepth+1)
+	}
+	checkLayers(p, []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv4, LayerTypeUDP, gopacket.LayerTypePayload}, t)
+}
+
 func BenchmarkDecodeSFlowPacket1(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		gopacket.NewPacket(SFlowTestPacket1, LinkTypeEthernet, gopacket.NoCopy)
@@ -1928,5 +1996,120 @@ func BenchmarkDecodeSFlowLayerPacket2(b *testing.B) {
 	var sflow SFlowDatagram
 	for i := 0; i < b.N; i++ {
 		sflow.DecodeFromBytes(SFlowTestPacket2[ /*eth*/ 14+ /*ipv4*/ 20+ /*udp*/ 8:], gopacket.NilDecodeFeedback)
+	}
+}
+
+// FuzzDecodeSFlow drives SFlowDatagram.DecodeFromBytes, the non-recovering
+// path, with mutations of the test datagrams. Any panic is a bug: a crafted
+// datagram must produce an error, never a crash.
+func FuzzDecodeSFlow(f *testing.F) {
+	seeds := [][]byte{
+		SFlowTestPacket1[42:], SFlowTestPacket2[42:], SFlowTestPacket3, SFlowTestPacket4,
+		SFlowTestPacket5, SFlowTestPacket6, SFlowTestPacket7, SFlowTestPacket8,
+		SFlowTestPacket9, SFlowTestPacket10, SFlowTestPacket11, SFlowEthernetFramePacket,
+		SFlowTestPacket12, SFlowTestPacket13,
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("SFlow decoder panicked: %v", r)
+			}
+		}()
+		_ = (&SFlowDatagram{}).DecodeFromBytes(data, gopacket.NilDecodeFeedback)
+	})
+}
+
+// sflowTestOpaque returns a sample or record: format, body length, body.
+func sflowTestOpaque(format uint32, body ...[]byte) []byte {
+	var content, d []byte
+	for _, b := range body {
+		content = append(content, b...)
+	}
+	putU32(&d, format)
+	putU32(&d, uint32(len(content)))
+	return append(d, content...)
+}
+
+// sflowTestWords returns the big-endian encoding of words.
+func sflowTestWords(words ...uint32) []byte {
+	var d []byte
+	for _, w := range words {
+		putU32(&d, w)
+	}
+	return d
+}
+
+// sflowTestIncomingVLANs decodes a datagram made of samples and returns the
+// incoming VLAN of every extended switch record of every flow sample.
+func sflowTestIncomingVLANs(t *testing.T, samples ...[]byte) ([]uint32, *SFlowDatagram) {
+	data := sflowTestWords(5, 1, 0x7f000001, 0, 0, 0, uint32(len(samples)))
+	for _, sample := range samples {
+		data = append(data, sample...)
+	}
+	dg := &SFlowDatagram{}
+	if err := dg.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal("Failed to decode datagram:", err)
+	}
+	var vlans []uint32
+	for _, sample := range dg.FlowSamples {
+		for _, record := range sample.Records {
+			vlans = append(vlans, record.(SFlowExtendedSwitchFlowRecord).IncomingVLAN)
+		}
+	}
+	return vlans, dg
+}
+
+// TestSFlowSampleLengthSkipsPadding checks that bytes a sample's length
+// covers behind its last record are stepped over, so the next sample is
+// read where the length says and the padding is not taken for a sample.
+func TestSFlowSampleLengthSkipsPadding(t *testing.T) {
+	flowSampleHeader := sflowTestWords(1, 1, 256, 256, 0, 1, 2, 1) // last: one record
+	padding := sflowTestWords(2, 12, 1, 1, 0)                      // reads as an empty counter sample
+	vlans, dg := sflowTestIncomingVLANs(t,
+		sflowTestOpaque(1, flowSampleHeader, sflowTestOpaque(1001, sflowTestWords(10, 0, 10, 0)), padding),
+		sflowTestOpaque(1, flowSampleHeader, sflowTestOpaque(1001, sflowTestWords(20, 0, 20, 0))))
+	if want := []uint32{10, 20}; !reflect.DeepEqual(want, vlans) {
+		t.Errorf("incoming VLANs of the flow samples: want %v, got %v", want, vlans)
+	}
+	if len(dg.CounterSamples) != 0 {
+		t.Errorf("padding inside a flow sample decoded as counter sample: %#v", dg.CounterSamples)
+	}
+}
+
+// TestSFlowRecordLengthSkipsPadding checks the same for the records of a
+// sample: padding covered by a record's length hides no record behind it.
+func TestSFlowRecordLengthSkipsPadding(t *testing.T) {
+	flowSampleHeader := sflowTestWords(1, 1, 256, 256, 0, 1, 2, 2) // last: two records
+	padding := sflowTestWords(1<<12|1, 0)                          // reads as an empty vendor record
+	vlans, _ := sflowTestIncomingVLANs(t,
+		sflowTestOpaque(1, flowSampleHeader,
+			sflowTestOpaque(1001, sflowTestWords(10, 0, 10, 0), padding),
+			sflowTestOpaque(1001, sflowTestWords(20, 0, 20, 0))))
+	if want := []uint32{10, 20}; !reflect.DeepEqual(want, vlans) {
+		t.Errorf("incoming VLANs of the flow sample: want %v, got %v", want, vlans)
+	}
+}
+
+// TestSFlowLengthDisagreesWithContent checks that a declared length shorter
+// than the content, or running past the datagram, is ignored: real agents
+// send such lengths and the samples still decode by content.
+func TestSFlowLengthDisagreesWithContent(t *testing.T) {
+	flowSampleHeader := sflowTestWords(1, 1, 256, 256, 0, 1, 2, 1) // last: one record
+	record := sflowTestOpaque(1001, sflowTestWords(10, 0, 10, 0))
+	second := sflowTestOpaque(1, flowSampleHeader, sflowTestOpaque(1001, sflowTestWords(20, 0, 20, 0)))
+
+	tooShort := sflowTestOpaque(1, flowSampleHeader, record)
+	tooShort[7] -= 4
+	if vlans, _ := sflowTestIncomingVLANs(t, tooShort, second); !reflect.DeepEqual([]uint32{10, 20}, vlans) {
+		t.Errorf("sample declared shorter than its content: got VLANs %v", vlans)
+	}
+
+	tooLong := sflowTestOpaque(1, flowSampleHeader, record)
+	tooLong[7] += 4
+	if vlans, _ := sflowTestIncomingVLANs(t, tooLong); !reflect.DeepEqual([]uint32{10}, vlans) {
+		t.Errorf("sample declared past the datagram: got VLANs %v", vlans)
 	}
 }

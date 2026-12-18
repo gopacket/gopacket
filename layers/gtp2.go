@@ -9,6 +9,9 @@ import (
 
 const gtp2MinimumSizeInBytes int = 4
 
+// gtp2Version is the only value of the 3-bit version field this decoder reads.
+const gtp2Version uint8 = 2
+
 // IE represents an Information Element in GTPv2, a key component for message structure
 type IE struct {
 	Type    uint8
@@ -34,24 +37,36 @@ type GTPv2 struct {
 
 // DecodeFromBytes analyses a byte slice and attempts to decode it as a GTPv2 packet
 func (g *GTPv2) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+	// start from a clean layer: DecodingLayerParser reuses one per packet
+	*g = GTPv2{}
+
 	hLen := gtp2MinimumSizeInBytes
 	dLen := len(data)
 	if dLen < hLen {
 		return fmt.Errorf("GTP packet too small: %d bytes", dLen)
 	}
 	g.Version = (data[0] >> 5) & 0x07
+	// GTPv1-C shares UDP port 2123 with GTPv2 but has a different header
+	// and IE layout, so only version 2 can be read with this decoder.
+	if g.Version != gtp2Version {
+		return fmt.Errorf("GTPv2 packet has version %d", g.Version)
+	}
 	g.PiggybackingFlag = ((data[0] >> 4) & 0x01) == 1
 	g.TEIDflag = ((data[0] >> 3) & 0x01) == 1
 	g.MessagePriority = (data[0] >> 2) & 0x01
 	g.MessageType = data[1]
 	g.MessageLength = binary.BigEndian.Uint16(data[2:4])
 
-	pLen := 4 + g.MessageLength
-	if uint16(dLen) < pLen {
+	// Message Length counts everything after the first 4 bytes. A packet may
+	// carry more (a piggybacked message, padding); that is not part of this
+	// message.
+	mEnd := gtp2MinimumSizeInBytes + int(g.MessageLength)
+	if dLen < mEnd {
 		return fmt.Errorf("GTP packet too small: %d bytes", dLen)
 	}
 
-	cIndex := uint16(hLen)
+	// The message can end past offset 65535, so the cursor has to be an int.
+	cIndex := hLen
 	if g.TEIDflag {
 		hLen += 4
 		cIndex += 4
@@ -61,7 +76,8 @@ func (g *GTPv2) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 		g.TEID = binary.BigEndian.Uint32(data[4:8])
 	}
 
-	if len(data) < int(cIndex)+3 {
+	// SequenceNumber (3 bytes) is followed by the 1-byte Spare.
+	if len(data) < cIndex+4 {
 		return fmt.Errorf("GTP packet too small for SequenceNumber: %d bytes", len(data))
 	}
 	g.SequenceNumber = uint32(data[cIndex])<<16 | uint32(data[cIndex+1])<<8 | uint32(data[cIndex+2])
@@ -69,15 +85,25 @@ func (g *GTPv2) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 	hLen += 4
 	cIndex += 4
 
-	for cIndex < uint16(dLen) {
-		ieType := data[cIndex]
-		ieLength := binary.BigEndian.Uint16(data[cIndex+1 : cIndex+3])
-		if cIndex+4+uint16(ieLength) > uint16(dLen) {
-			return fmt.Errorf("IE %d exceeds packet length", ieType)
+	if mEnd < cIndex {
+		return fmt.Errorf("GTP message length %d does not cover the header", g.MessageLength)
+	}
+
+	for cIndex < mEnd {
+		// Need the full 4-byte IE header; int arithmetic so a 16-bit length
+		// cannot wrap past the bound.
+		if cIndex+4 > mEnd {
+			return fmt.Errorf("GTPv2 IE header truncated at offset %d", cIndex)
 		}
-		ieContent := data[cIndex+4 : cIndex+4+uint16(ieLength)]
+		ieType := data[cIndex]
+		ieLength := int(binary.BigEndian.Uint16(data[cIndex+1 : cIndex+3]))
+		ieEnd := cIndex + 4 + ieLength
+		if ieEnd > mEnd {
+			return fmt.Errorf("IE %d exceeds message length", ieType)
+		}
+		ieContent := data[cIndex+4 : ieEnd]
 		g.IEs = append(g.IEs, IE{Type: ieType, Content: ieContent})
-		cIndex += 4 + uint16(ieLength)
+		cIndex = ieEnd
 	}
 
 	g.BaseLayer = BaseLayer{Contents: data[:cIndex], Payload: data[cIndex:]}

@@ -116,6 +116,9 @@ func decodeLCM(data []byte, p gopacket.PacketBuilder) error {
 
 // DecodeFromBytes decodes the given bytes into this layer.
 func (lcm *LCM) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+	// start from a clean layer: DecodingLayerParser reuses one per packet
+	*lcm = LCM{}
+
 	if len(data) < 8 {
 		df.SetTruncated()
 		return errors.New("LCM < 8 bytes")
@@ -135,6 +138,13 @@ func (lcm *LCM) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 
 	if lcm.Magic == LCMFragmentedHeaderMagic {
 		lcm.Fragmented = true
+
+		// The fragmented header adds size(4) + fragOffset(4) + fragNumber(2) +
+		// totalFragments(2) = 12 bytes on top of the 8 already consumed.
+		if len(data) < offset+12 {
+			df.SetTruncated()
+			return errors.New("LCM fragmented header truncated")
+		}
 
 		lcm.PayloadSize = binary.BigEndian.Uint32(data[offset : offset+4])
 		offset += 4

@@ -77,6 +77,13 @@ func (sll *LinuxSLL) LinkFlow() gopacket.Flow {
 }
 
 func (sll *LinuxSLL) NextLayerType() gopacket.LayerType {
+	// As in LinuxSLL2, the protocol type is not an ethernet type when the
+	// captured frame had an 802.3 length field: libpcap then writes 0x0004
+	// and the payload begins with an 802.2 LLC header. A radiotap record
+	// carries no meaningful protocol type, so leave it alone.
+	if sll.EthernetType == LinuxSLL2EthernetTypeLLC && sll.AddrType != uint16(ARPHardwareTypeDot11Radiotap) {
+		return LayerTypeLLC
+	}
 	return sll.EthernetType.LayerType()
 }
 
@@ -87,8 +94,13 @@ func (sll *LinuxSLL) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) er
 	sll.PacketType = LinuxSLLPacketType(binary.BigEndian.Uint16(data[0:2]))
 	sll.AddrType = binary.BigEndian.Uint16(data[2:4])
 	sll.AddrLen = binary.BigEndian.Uint16(data[4:6])
+	// The address field is a fixed 8-byte window at offset 6; anything larger is
+	// invalid and would otherwise wrap the uint16 addition below.
+	if sll.AddrLen > 8 {
+		return fmt.Errorf("Linux SLL invalid address length %d", sll.AddrLen)
+	}
 
-	sll.Addr = net.HardwareAddr(data[6 : sll.AddrLen+6])
+	sll.Addr = net.HardwareAddr(data[6 : 6+int(sll.AddrLen)])
 	sll.EthernetType = EthernetType(binary.BigEndian.Uint16(data[14:16]))
 	sll.BaseLayer = BaseLayer{data[:16], data[16:]}
 
@@ -102,5 +114,8 @@ func decodeLinuxSLL(data []byte, p gopacket.PacketBuilder) error {
 	}
 	p.AddLayer(sll)
 	p.SetLinkLayer(sll)
+	if next := sll.NextLayerType(); next == LayerTypeLLC {
+		return p.NextDecoder(next)
+	}
 	return p.NextDecoder(sll.EthernetType)
 }

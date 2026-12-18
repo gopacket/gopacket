@@ -1375,6 +1375,86 @@ func TestSCTPChunkBadLength(t *testing.T) {
 	gopacket.NewPacket(data, LinkTypeEthernet, gopacket.Default)
 }
 
+// TestSCTPDataPayloadPadding checks that a DATA chunk's padding, which the
+// sender chooses and the receiver discards, is not reported as user data,
+// and that a re-serialized chunk gets zero padding.
+func TestSCTPDataPayloadPadding(t *testing.T) {
+	data := []byte{
+		0x0b, 0x59, 0x0b, 0x59, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // common header
+		// DATA, length 17: 1 byte of user data, 3 bytes of padding
+		0x00, 0x03, 0x00, 0x11, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x41, 0xff, 0xee, 0xdd,
+		// DATA, length 18: 2 bytes of user data, 2 bytes of padding
+		0x00, 0x03, 0x00, 0x12, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x42, 0x43, 0xff, 0xee,
+		// DATA, length 16: no user data
+		0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		// DATA, length 20: 4 bytes of user data, no padding
+		0x00, 0x03, 0x00, 0x14, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x44, 0x45, 0x46, 0x47,
+	}
+	p := gopacket.NewPacket(data, LayerTypeSCTP, gopacket.Default)
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+	}
+	want := []string{"A", "BC", "", "DEFG"}
+	var got []*SCTPData
+	for _, l := range p.Layers() {
+		if sc, ok := l.(*SCTPData); ok {
+			got = append(got, sc)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d SCTPData layers, want %d", len(got), len(want))
+	}
+	for i, sc := range got {
+		if string(sc.Payload) != want[i] {
+			t.Errorf("chunk %d: got payload %q, want %q", i, sc.Payload, want[i])
+		}
+		if len(sc.Contents) != roundUpToNearest4(16+len(want[i])) {
+			t.Errorf("chunk %d: got %d bytes of contents, want %d", i, len(sc.Contents), roundUpToNearest4(16+len(want[i])))
+		}
+	}
+
+	// The padding of a re-serialized chunk must be zero, not whatever the
+	// buffer held before.
+	buf := gopacket.NewSerializeBuffer()
+	dirty, _ := buf.PrependBytes(4)
+	copy(dirty, []byte{0xaa, 0xaa, 0xaa, 0xaa})
+	buf.Clear()
+	if err := got[0].SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes()[16:], []byte{0x41, 0, 0, 0}) {
+		t.Errorf("got padding %x, want 41000000", buf.Bytes()[16:])
+	}
+}
+
+// TestSCTPUnknownChunkBundled checks that a chunk type without a decoder is
+// skipped over and the chunks bundled after it are still decoded, as a
+// receiver does for types 0x80-0xFF (RFC 9260 3.2).
+func TestSCTPUnknownChunkBundled(t *testing.T) {
+	data := append(make([]byte, 12),
+		// PAD chunk (RFC 4820), length 8
+		0x84, 0, 0, 8, 0, 0, 0, 0,
+		// DATA chunk, B|E, length 20, TSN 1, stream 0, PPID 46, 4 bytes of data
+		0, 3, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 46, 'd', 'a', 't', 'a',
+	)
+	p := gopacket.NewPacket(data, LayerTypeSCTP, testDecodeOptions)
+	checkLayers(p, []gopacket.LayerType{LayerTypeSCTP, LayerTypeSCTPUnknownChunkType, LayerTypeSCTPData}, t)
+	sd, ok := p.Layer(LayerTypeSCTPData).(*SCTPData)
+	if !ok || string(sd.Payload) != "data" {
+		t.Fatalf("DATA chunk behind unknown chunk not decoded: %+v", sd)
+	}
+
+	// An unknown chunk whose length runs past the packet must still fail.
+	data = append(make([]byte, 12), 0x84, 0, 0, 12, 0, 0, 0, 0)
+	p = gopacket.NewPacket(data, LayerTypeSCTP, testDecodeOptions)
+	if p.ErrorLayer() == nil || p.ErrorLayer().LayerType() != gopacket.LayerTypeDecodeFailure {
+		t.Errorf("oversized unknown chunk decoded without error, got %v", p.ErrorLayer())
+	}
+}
+
 // TestSTP
 func TestSTP(t *testing.T) {
 	testSTPpacket := []byte{
@@ -1385,4 +1465,38 @@ func TestSTP(t *testing.T) {
 	}
 	p := gopacket.NewPacket(testSTPpacket, LinkTypeEthernet, testDecodeOptions)
 	checkLayers(p, []gopacket.LayerType{LayerTypeEthernet, LayerTypeLLC, LayerTypeSTP}, t)
+}
+
+func TestDecodeCiscoDiscoveryIPv6Address(t *testing.T) {
+	// 10.0.0.1 as an NLPID entry, then 2001:db8::1 as an 802.2 entry whose
+	// protocol is the LLC/SNAP header with the given EtherType.
+	addrs := func(ethertype ...byte) []byte {
+		v := []byte{0, 0, 0, 2, 0x01, 0x01, 0xcc, 0x00, 0x04, 10, 0, 0, 1}
+		v = append(v, 0x02, 0x08, 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00)
+		v = append(v, ethertype...)
+		v = append(v, 0x00, 0x10)
+		return append(v, net.ParseIP("2001:db8::1")...)
+	}
+	for _, test := range []struct {
+		value []byte
+		want  []net.IP
+	}{
+		{addrs(0x86, 0xdd), []net.IP{net.IPv4(10, 0, 0, 1), net.ParseIP("2001:db8::1")}},
+		{addrs(0x08, 0x00), []net.IP{net.IPv4(10, 0, 0, 1)}},
+	} {
+		data := []byte{0x02, 0xb4, 0x00, 0x00}
+		for _, typ := range []CDPTLVType{CDPTLVAddress, CDPTLVMgmtAddresses} {
+			data = append(data, 0x00, byte(typ), 0x00, byte(4+len(test.value)))
+			data = append(data, test.value...)
+		}
+		p := gopacket.NewPacket(data, LayerTypeCiscoDiscovery, testDecodeOptions)
+		checkLayers(p, []gopacket.LayerType{LayerTypeCiscoDiscovery, LayerTypeCiscoDiscoveryInfo}, t)
+		info := p.Layer(LayerTypeCiscoDiscoveryInfo).(*CiscoDiscoveryInfo)
+		if !reflect.DeepEqual(info.Addresses, test.want) {
+			t.Errorf("Addresses mismatch, got %v want %v", info.Addresses, test.want)
+		}
+		if !reflect.DeepEqual(info.MgmtAddresses, test.want) {
+			t.Errorf("MgmtAddresses mismatch, got %v want %v", info.MgmtAddresses, test.want)
+		}
+	}
 }

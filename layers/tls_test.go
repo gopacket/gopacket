@@ -5,11 +5,43 @@
 package layers
 
 import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"os/exec"
 	"reflect"
+	"runtime/debug"
 	"testing"
 
 	"github.com/gopacket/gopacket"
 )
+
+func TestTLSRecordDepth(t *testing.T) {
+	const records = 10000
+	const childEnv = "GOPACKET_TLS_DEPTH_CHILD"
+
+	if os.Getenv(childEnv) == "1" {
+		debug.SetMaxStack(1 << 20)
+		data := bytes.Repeat([]byte{0x17, 0x03, 0x03, 0, 0}, records)
+		var tls TLS
+		if err := tls.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+			t.Fatal(err)
+		}
+		if len(tls.AppData) != records {
+			t.Fatalf("decoded %d records, want %d", len(tls.AppData), records)
+		}
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTLSRecordDepth$")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if len(out) > 400 {
+			out = out[:400]
+		}
+		t.Fatalf("TLS record decoding exhausted the stack: %v\n%s", err, out)
+	}
+}
 
 // https://github.com/tintinweb/scapy-ssl_tls/blob/master/tests/files/RSA_WITH_AES_128_CBC_SHA.pcap
 // WARNING! Tests are specific for each packet. If you change a packet, please review their tests.
@@ -17,9 +49,9 @@ import (
 // Packet 4 - Client Hello (full packet, from Ethernet to TLS layers)
 var testClientHello = []byte{
 	0x00, 0x0c, 0x29, 0x1f, 0xab, 0x17, 0x00, 0x50, 0x56, 0xc0, 0x00, 0x08, 0x08, 0x00, 0x45, 0x00,
-	0x00, 0xfe, 0x71, 0x42, 0x40, 0x00, 0x80, 0x06, 0x4e, 0xe1, 0xc0, 0xa8, 0xdc, 0x01, 0xc0, 0xa8,
+	0x01, 0x15, 0x71, 0x42, 0x40, 0x00, 0x80, 0x06, 0x4e, 0xca, 0xc0, 0xa8, 0xdc, 0x01, 0xc0, 0xa8,
 	0xdc, 0x83, 0x2f, 0x0e, 0x01, 0xbb, 0x25, 0x6c, 0xbd, 0x3d, 0xcc, 0xce, 0xe1, 0xf7, 0x50, 0x18,
-	0xff, 0xff, 0x7c, 0xaf, 0x00, 0x00, 0x16, 0x03, 0x01, 0x00, 0xd1, 0x01, 0x00, 0x00, 0xcd, 0x03,
+	0xff, 0xff, 0x76, 0xa4, 0x00, 0x00, 0x16, 0x03, 0x01, 0x00, 0xe8, 0x01, 0x00, 0x00, 0xe4, 0x03,
 	0x01, 0xff, 0xa2, 0x88, 0x97, 0x7c, 0x41, 0xa1, 0x08, 0x34, 0x2c, 0x98, 0xc2, 0x70, 0x04, 0xa0,
 	0x5d, 0x5f, 0x39, 0xef, 0xe0, 0x70, 0xd5, 0x12, 0xf1, 0x35, 0x17, 0xb6, 0x0d, 0xc4, 0xd3, 0x09,
 	0x85, 0x00, 0x00, 0x5a, 0xc0, 0x14, 0xc0, 0x0a, 0x00, 0x39, 0x00, 0x38, 0x00, 0x88, 0x00, 0x87,
@@ -38,7 +70,7 @@ var testClientHello = []byte{
 }
 var testClientHelloDecoded = &TLS{
 	BaseLayer: BaseLayer{
-		Contents: testClientHello[54:268],
+		Contents: testClientHello[54:291],
 		Payload:  nil,
 	},
 	ChangeCipherSpec: nil,
@@ -47,11 +79,11 @@ var testClientHelloDecoded = &TLS{
 			TLSRecordHeader: TLSRecordHeader{
 				ContentType: 22,
 				Version:     0x0301,
-				Length:      209,
+				Length:      232,
 			},
 			ClientHello: TLSHandshakeRecordClientHello{
 				HandshakeType:            0x1,
-				Length:                   0xcd,
+				Length:                   0xe4,
 				ProtocolVersion:          0x301,
 				Random:                   []uint8{0xff, 0xa2, 0x88, 0x97, 0x7c, 0x41, 0xa1, 0x8, 0x34, 0x2c, 0x98, 0xc2, 0x70, 0x4, 0xa0, 0x5d, 0x5f, 0x39, 0xef, 0xe0, 0x70, 0xd5, 0x12, 0xf1, 0x35, 0x17, 0xb6, 0xd, 0xc4, 0xd3, 0x9, 0x85},
 				SessionIDLength:          0x0,
@@ -262,6 +294,121 @@ func TestParseTLSClientHello(t *testing.T) {
 	}
 }
 
+// A ClientHello must be decoded from its own record body only, never from the
+// bytes that happen to follow it in the segment or in the backing array.
+func TestParseTLSClientHelloBeyondRecord(t *testing.T) {
+	// Handshake record whose body is the single byte 0x01 (ClientHello).
+	short := []byte{0x16, 0x03, 0x01, 0x00, 0x01, 0x01}
+
+	// A reused capture buffer whose tail still holds an earlier ClientHello.
+	reused := append([]byte{}, testClientHello[54:]...)
+	copy(reused, short)
+
+	// The short record followed by another record in the same segment.
+	followed := append(append([]byte{}, short...), 0x17, 0x03, 0x01, 0x00, 0x40)
+	followed = append(followed, make([]byte, 0x40)...)
+
+	// A well-framed record whose extensions and host name lengths overrun it,
+	// in a slice with spare capacity.
+	overrun := append(make([]byte, 0, 1500),
+		0x16, 0x03, 0x01, 0x00, 0x35, // record: handshake, length 53
+		0x01, 0x00, 0x00, 0x31, 0x03, 0x03) // ClientHello, length 49
+	overrun = append(overrun, bytes.Repeat([]byte{0xaa}, 32)...)
+	overrun = append(overrun, 0x00, 0x00, 0x00, 0x00, // no session ID, cipher suites, compression
+		0x00, 0x32, // extensions length 50; 9 bytes remain
+		0x00, 0x00, 0x00, 0x2e, 0x00, 0x2c, 0x00, 0x00, 0x29) // server_name, host name length 41
+	overrun = overrun[:len(overrun):1500]
+
+	for name, data := range map[string][]byte{
+		"backing array": reused[:len(short)],
+		"next record":   followed,
+		"inner lengths": overrun,
+	} {
+		var got TLS
+		if err := got.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err == nil {
+			t.Errorf("%s: no error for a ClientHello reaching past its record, got:\n%#v", name, got.Handshake)
+		}
+	}
+}
+
+// A host name length near 0xffff must not wrap the 16-bit offset arithmetic
+// in the server_name extension into a reversed slice.
+func TestParseTLSClientHelloSNILengthWrap(t *testing.T) {
+	data := []byte{
+		0x16, 0x03, 0x01, 0x00, 0x39, // record: handshake, length 57
+		0x01, 0x00, 0x00, 0x35, 0x03, 0x03, // ClientHello, length 53
+	}
+	data = append(data, bytes.Repeat([]byte{0xaa}, 32)...)
+	data = append(data, 0x00, 0x00, 0x00, 0x00, // no session ID, cipher suites, compression
+		0x00, 0x0d, // extensions length 13
+		0x00, 0x00, 0x00, 0x09, 0x00, 0x07, 0x00, 0xff, 0xf8, 0x41, 0x42, 0x43, 0x44) // server_name, host name length 0xfff8
+
+	var got TLS
+	if err := got.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if sni := got.Handshake[0].ClientHello.SNI; len(sni) != 0 {
+		t.Errorf("got SNI %q from an overlong host name", sni)
+	}
+}
+
+// tlsHandshakeRecords puts each fragment into a handshake record of its own.
+func tlsHandshakeRecords(fragments ...[]byte) []byte {
+	var data []byte
+	for _, f := range fragments {
+		data = append(data, 0x16, 0x03, 0x01, byte(len(f)>>8), byte(len(f)))
+		data = append(data, f...)
+	}
+	return data
+}
+
+// A ClientHello fragmented over several handshake records in the same data
+// is decoded from all of them, with one record entry per record on the wire.
+func TestParseTLSClientHelloFragmented(t *testing.T) {
+	msg := testClientHello[59:]
+	want := testClientHelloDecoded.Handshake[0].ClientHello
+
+	for _, test := range []struct {
+		name      string
+		fragments [][]byte
+	}{
+		{"two records", [][]byte{msg[:64], msg[64:]}},
+		{"three records", [][]byte{msg[:64], msg[64:200], msg[200:]}},
+		{"empty record between", [][]byte{msg[:64], nil, msg[64:]}},
+	} {
+		data := append(tlsHandshakeRecords(test.fragments...), testDoubleAppData...)
+		var got TLS
+		if err := got.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+			t.Errorf("%s: TLS DecodeFromBytes failed: %v", test.name, err)
+			continue
+		}
+		if len(got.Handshake) != len(test.fragments) || len(got.AppData) != 2 {
+			t.Errorf("%s: got %d handshake and %d application data records, want %d and 2",
+				test.name, len(got.Handshake), len(got.AppData), len(test.fragments))
+			continue
+		}
+		if !reflect.DeepEqual(got.Handshake[0].ClientHello, want) {
+			t.Errorf("%s: ClientHello doesn't match:\ngot:\n%#v\n\nwant:\n%#v\n\n", test.name, got.Handshake[0].ClientHello, want)
+		}
+		for i, r := range got.Handshake {
+			wantHeader := TLSRecordHeader{ContentType: TLSHandshake, Version: 0x0301, Length: uint16(len(test.fragments[i]))}
+			if r.TLSRecordHeader != wantHeader {
+				t.Errorf("%s: record %d header: got %#v want %#v", test.name, i, r.TLSRecordHeader, wantHeader)
+			}
+		}
+	}
+
+	// A hello whose continuation is in another segment is what it was: a
+	// record skipped as encrypted, with no error.
+	var got TLS
+	if err := got.DecodeFromBytes(tlsHandshakeRecords(msg[:64]), gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal("TLS DecodeFromBytes failed on a lone fragment:", err)
+	}
+	if len(got.Handshake) != 1 || got.Handshake[0].ClientHello.HandshakeType != 0 {
+		t.Errorf("lone fragment: got %#v", got.Handshake)
+	}
+}
+
 func TestTLSClientHelloDecodeFromBytes(t *testing.T) {
 	var got TLS
 	want := *testClientKeyExchangeDecoded
@@ -404,5 +551,53 @@ func TestSerializeTLSAlertEncrypted(t *testing.T) {
 		}
 	} else {
 		t.Error("No TLS layer type found in reconstructed packet")
+	}
+}
+
+// TestParseTLSClientHelloSNILengthOverflow sets the server_name HostName
+// length to values whose 16-bit sum with the field offset wraps. The bound
+// used to be computed in uint16, which produced inverted slice bounds.
+func TestParseTLSClientHelloSNILengthOverflow(t *testing.T) {
+	hostname := []byte("www.google.com")
+	lengthOffset := bytes.Index(testClientHello, hostname) - 2
+	if lengthOffset < 0 {
+		t.Fatal("host name not found in the test packet")
+	}
+
+	for length := 0xfff7; length <= 0xffff; length++ {
+		data := append([]byte{}, testClientHello...)
+		binary.BigEndian.PutUint16(data[lengthOffset:], uint16(length))
+
+		p := gopacket.NewPacket(data, LinkTypeEthernet, testTLSDecodeOptions)
+		if p.ErrorLayer() != nil {
+			t.Fatalf("length %#x: %v", length, p.ErrorLayer().Error())
+		}
+		tls, ok := p.Layer(LayerTypeTLS).(*TLS)
+		if !ok {
+			t.Fatalf("length %#x: no TLS layer", length)
+		}
+		if sni := tls.Handshake[0].ClientHello.SNI; sni != nil {
+			t.Errorf("length %#x: SNI %q, want none", length, sni)
+		}
+	}
+}
+
+// TestTLSDecodeFromBytesReuse checks that a reused TLS layer does not keep
+// records of an earlier packet, and with them that packet's buffer, in the
+// unused capacity of its record slices.
+func TestTLSDecodeFromBytesReuse(t *testing.T) {
+	record := []byte{0x17, 0x03, 0x03, 0x00, 0x01, 0x41}
+	three := append(append(append([]byte{}, record...), record...), record...)
+	tls := &TLS{}
+	if err := tls.DecodeFromBytes(three, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if err := tls.DecodeFromBytes(record, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	for i, rec := range tls.AppData[len(tls.AppData):cap(tls.AppData)] {
+		if rec.Payload != nil || rec.Length != 0 {
+			t.Errorf("stale record in unused slot %d: %+v", i, rec)
+		}
 	}
 }

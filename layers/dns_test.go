@@ -8,6 +8,7 @@ package layers
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"strings"
 	"testing"
@@ -1322,6 +1323,50 @@ func TestMalformedDNSOPT(t *testing.T) {
 	}
 }
 
+// dnsPointerChainQuery builds a query whose question name is a chain of
+// compression pointers: hops nodes of [62 octet label][pointer to the next
+// node], ending in a node with a label of lastLabelLen octets and the root.
+func dnsPointerChainQuery(hops, lastLabelLen int) []byte {
+	msg := []byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	for i := 0; i < hops; i++ {
+		msg = append(msg, 62)
+		msg = append(msg, bytes.Repeat([]byte{'a'}, 62)...)
+		next := len(msg) + 2
+		msg = append(msg, 0xc0|byte(next>>8), byte(next))
+	}
+	msg = append(msg, byte(lastLabelLen))
+	msg = append(msg, bytes.Repeat([]byte{'b'}, lastLabelLen)...)
+	msg = append(msg, 0x00)
+	return append(msg, 0x00, 0x01, 0x00, 0x01)
+}
+
+func TestDNSNameTooLongThroughPointers(t *testing.T) {
+	// Every hop passes the per-level length check, so only a check on the
+	// whole name rejects this.
+	for _, hops := range []int{5, 250} {
+		var dns DNS
+		err := dns.DecodeFromBytes(dnsPointerChainQuery(hops, 1), gopacket.NilDecodeFeedback)
+		if err != errDNSNameTooLong {
+			t.Errorf("%d hops: got error %v, want %v", hops, err, errDNSNameTooLong)
+		}
+	}
+}
+
+func TestDNSNameLengthLimitThroughPointers(t *testing.T) {
+	// 4 hops of 63 octets, a 2-octet label and the root make exactly 255
+	// octets, which is still a valid name; one more octet is not.
+	var dns DNS
+	if err := dns.DecodeFromBytes(dnsPointerChainQuery(4, 1), gopacket.NilDecodeFeedback); err != nil {
+		t.Fatalf("255 octet name rejected: %v", err)
+	}
+	if got, want := len(dns.Questions[0].Name), 4*63+1; got != want {
+		t.Errorf("decoded name is %d bytes, want %d", got, want)
+	}
+	if err := dns.DecodeFromBytes(dnsPointerChainQuery(4, 2), gopacket.NilDecodeFeedback); err != errDNSNameTooLong {
+		t.Errorf("256 octet name: got error %v, want %v", err, errDNSNameTooLong)
+	}
+}
+
 // testPacketDNSPanic7 is the packet:
 //
 //	07:56:25.174747 IP 10.77.0.11.53 > 10.1.0.67.55777: 41808*-| 3/7/0 TXT "google-site-verification=DC2uC-T8kD33lINhNzfo0bNBrw-vrCXs5BPF5BXY56g", TXT "v=spf1 include:spf-a.outlook.com include:spf-b.outlook.com ip4:157.55.9.128/25 include:spf.protection.outlook.com include:spf-a.hotmail.com include:_spf-ssg-b.microsoft.com include:_spf-ssg-c.microsoft.com ~all", TXT "google-site-verification=0iLWhIMhXEkeWwWfFU4ursTn-_OvoOjaA0Lr7Pg1sEM" (512)
@@ -1442,4 +1487,189 @@ func TestDNSPacketWriteAnswer(t *testing.T) {
 	if want, got := 86, len(buf.Bytes()); want != got {
 		t.Fatalf("Encoded size, want %d got %d", want, got)
 	}
+}
+
+// A and AAAA records must only write what they reserve: the bytes a reused
+// SerializeBuffer hands out still hold the previously serialized packet.
+func TestDNSPacketWriteAddressLength(t *testing.T) {
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{FixLengths: true}
+	serialize := func(rrType DNSType, ip net.IP) []byte {
+		if err := gopacket.SerializeLayers(buf, opts, gopacket.Payload(bytes.Repeat([]byte{0xff}, 64))); err != nil {
+			t.Fatal(err)
+		}
+		if err := gopacket.SerializeLayers(buf, opts, &DNS{Answers: []DNSResourceRecord{
+			{Type: rrType, Class: DNSClassAny, IP: ip},
+		}}); err != nil {
+			t.Fatalf("%v with %d byte address: %v", rrType, len(ip), err)
+		}
+		return buf.Bytes()
+	}
+
+	// An empty address is RDLENGTH 0, as decoded from an RFC 2136 update.
+	for _, rrType := range []DNSType{DNSTypeA, DNSTypeAAAA} {
+		want := []byte{
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, byte(rrType), 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		}
+		if got := serialize(rrType, nil); !bytes.Equal(got, want) {
+			t.Errorf("%v with empty RDATA, want %x got %x", rrType, want, got)
+		}
+	}
+
+	// A wrong-length address still gets the record's size, with no stale bytes.
+	for _, test := range []struct {
+		rrType DNSType
+		ip     net.IP
+		want   []byte
+	}{
+		{DNSTypeA, net.IP{1, 2, 3}, []byte{0, 0, 0, 0}},
+		{DNSTypeA, net.IP{1, 2, 3, 4, 5}, []byte{0, 0, 0, 0}},
+		{DNSTypeA, net.IP{15: 1}, []byte{0, 0, 0, 0}},
+		{DNSTypeAAAA, net.IP{1, 2, 3, 4}, []byte{1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+		{DNSTypeAAAA, net.IP{16: 1}, make([]byte, 16)},
+	} {
+		got := serialize(test.rrType, test.ip)
+		if rdata := got[23:]; !bytes.Equal(rdata, test.want) {
+			t.Errorf("%v with %d byte address, want RDATA %x got %x", test.rrType, len(test.ip), test.want, rdata)
+		}
+	}
+}
+
+// testDNSBadAddressLength is a response to "www.example.com A" whose one answer
+// is an A record with RDLENGTH 16 (the RDATA is ::ffff:93.184.216.34).
+var testDNSBadAddressLength = []byte{
+	0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x03, 0x77, 0x77, 0x77,
+	0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01, 0x00,
+	0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01, 0x2c, 0x00, 0x10, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x5d, 0xb8, 0xd8, 0x22,
+}
+
+func TestDNSBadAddressLength(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rrType  DNSType
+		rdata   []byte
+		wantErr string
+	}{
+		{"A/16", DNSTypeA, testDNSBadAddressLength[45:], "A record is not 4 bytes"},
+		{"A/3", DNSTypeA, testDNSBadAddressLength[58:], "A record is not 4 bytes"},
+		{"AAAA/4", DNSTypeAAAA, testDNSBadAddressLength[57:], "AAAA record is not 16 bytes"},
+		{"AAAA/20", DNSTypeAAAA, append(append([]byte{}, testDNSBadAddressLength[45:]...), 0, 0, 0, 0), "AAAA record is not 16 bytes"},
+		{"A/4", DNSTypeA, testDNSBadAddressLength[57:], ""},
+		{"AAAA/16", DNSTypeAAAA, testDNSBadAddressLength[45:], ""},
+	} {
+		data := append([]byte{}, testDNSBadAddressLength[:45]...)
+		binary.BigEndian.PutUint16(data[35:], uint16(tc.rrType))
+		binary.BigEndian.PutUint16(data[43:], uint16(len(tc.rdata)))
+		data = append(data, tc.rdata...)
+
+		dns := &DNS{}
+		err := dns.DecodeFromBytes(data, gopacket.NilDecodeFeedback)
+		if tc.wantErr == "" {
+			if err != nil {
+				t.Errorf("%s: unexpected error: %v", tc.name, err)
+			} else if len(dns.Answers) != 1 || !bytes.Equal(dns.Answers[0].IP, tc.rdata) {
+				t.Errorf("%s: bad decode: %v", tc.name, dns.Answers)
+			}
+		} else if err == nil {
+			t.Errorf("%s: no error decoding answer with RDLENGTH %d", tc.name, len(tc.rdata))
+		} else if !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: unexpected error message: %v", tc.name, err)
+		}
+	}
+}
+
+// testPacketDNSOverTCP is the query `www.example.com A` (ID 0x1234, RD set)
+// sent over TCP to port 53, the two-octet message length of RFC 1035
+// section 4.2.2 in front of the message:
+//
+//	IP 10.0.0.1.40000 > 10.0.0.53.53: Flags [P.], seq 1:36, ack 1, win 65535, length 35 4660+ A? www.example.com. (33)
+var testPacketDNSOverTCP = []byte{
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x45, 0x00,
+	0x00, 0x4b, 0x00, 0x00, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x0a, 0x00,
+	0x00, 0x35, 0x9c, 0x40, 0x00, 0x35, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x50, 0x18,
+	0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x03, 0x77, 0x77, 0x77, 0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65,
+	0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01, 0x00, 0x01,
+}
+
+func checkDNSOverTCPQuery(t *testing.T, dns *DNS) {
+	t.Helper()
+	if dns.ID != 0x1234 || !dns.RD || dns.QR {
+		t.Errorf("unexpected header: ID=%#x RD=%v QR=%v", dns.ID, dns.RD, dns.QR)
+	}
+	if len(dns.Questions) != 1 {
+		t.Fatalf("expected 1 question, got %d", len(dns.Questions))
+	}
+	q := dns.Questions[0]
+	if string(q.Name) != "www.example.com" || q.Type != DNSTypeA || q.Class != DNSClassIN {
+		t.Errorf("unexpected question %s %v %v", q.Name, q.Type, q.Class)
+	}
+}
+
+// A DNS message over TCP is decoded behind its length prefix; a second
+// message in the same segment is left as the layer's payload.
+func TestPacketDNSOverTCP(t *testing.T) {
+	opts := gopacket.DecodeOptions{SkipDecodeRecovery: true, DecodeStreamsAsDatagrams: true}
+	p := gopacket.NewPacket(testPacketDNSOverTCP, LinkTypeEthernet, opts)
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+	}
+	checkLayers(p, []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv4, LayerTypeTCP, LayerTypeDNS}, t)
+	dns, ok := p.ApplicationLayer().(*DNS)
+	if !ok {
+		t.Fatalf("application layer is %T, want *DNS", p.ApplicationLayer())
+	}
+	checkDNSOverTCPQuery(t, dns)
+	if want, got := testPacketDNSOverTCP[56:], dns.LayerContents(); !bytes.Equal(want, got) {
+		t.Errorf("DNS contents: want %x, got %x", want, got)
+	}
+	if len(dns.LayerPayload()) != 0 {
+		t.Errorf("unexpected trailing payload %x", dns.LayerPayload())
+	}
+
+	// Two pipelined messages: the first is decoded, the second is payload.
+	second := testPacketDNSOverTCP[54:]
+	pipelined := append(append([]byte{}, testPacketDNSOverTCP...), second...)
+	binary.BigEndian.PutUint16(pipelined[16:], uint16(len(pipelined)-14))
+	p = gopacket.NewPacket(pipelined, LinkTypeEthernet, opts)
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode pipelined packet:", p.ErrorLayer().Error())
+	}
+	dns = p.Layer(LayerTypeDNS).(*DNS)
+	checkDNSOverTCPQuery(t, dns)
+	if !bytes.Equal(dns.LayerPayload(), second) {
+		t.Errorf("pipelined payload: want %x, got %x", second, dns.LayerPayload())
+	}
+
+	// A segment starting with the bare message, its prefix sent in an earlier
+	// segment: the ID 0x1234 read as a prefix does not fit, so the bytes
+	// decode from the first byte as they always did.
+	bare := append(append([]byte{}, testPacketDNSOverTCP[:54]...), testPacketDNSOverTCP[56:]...)
+	binary.BigEndian.PutUint16(bare[16:], uint16(len(bare)-14))
+	p = gopacket.NewPacket(bare, LinkTypeEthernet, opts)
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode bare packet:", p.ErrorLayer().Error())
+	}
+	checkDNSOverTCPQuery(t, p.Layer(LayerTypeDNS).(*DNS))
+
+	// The same message over UDP carries no prefix and decodes as before.
+	udp := gopacket.NewPacket(testPacketDNSOverUDP(), LinkTypeEthernet, opts)
+	if udp.ErrorLayer() != nil {
+		t.Fatal("Failed to decode UDP packet:", udp.ErrorLayer().Error())
+	}
+	checkDNSOverTCPQuery(t, udp.Layer(LayerTypeDNS).(*DNS))
+}
+
+// testPacketDNSOverUDP wraps the message of testPacketDNSOverTCP in a UDP
+// datagram to port 53.
+func testPacketDNSOverUDP() []byte {
+	msg := testPacketDNSOverTCP[56:]
+	frame := append([]byte{}, testPacketDNSOverTCP[:34]...)
+	frame[23] = byte(IPProtocolUDP)
+	frame = append(frame, 0x9c, 0x40, 0x00, 0x35, 0x00, byte(8+len(msg)), 0x00, 0x00)
+	frame = append(frame, msg...)
+	binary.BigEndian.PutUint16(frame[16:], uint16(len(frame)-14))
+	return frame
 }

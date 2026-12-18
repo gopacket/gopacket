@@ -8,6 +8,7 @@
 package layers
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -57,6 +58,11 @@ const (
 	// ICMPv6OptRecursiveDNSServer is used in Router Advertisement messages to
 	// advertise recursive DNS servers.
 	ICMPv6OptRecursiveDNSServer = 25
+
+	// ICMPv6OptCaptivePortal advertises a Captive Portal API URI in a Router
+	// Advertisement (RFC 8910). The payload includes any NUL padding needed
+	// to align the option, including its two-byte header, to eight bytes.
+	ICMPv6OptCaptivePortal ICMPv6Opt = 37
 )
 
 // ICMPv6Echo represents the structure of a ping.
@@ -131,6 +137,8 @@ func (i ICMPv6Opt) String() string {
 		return "MTU"
 	case ICMPv6OptRecursiveDNSServer:
 		return "RecursiveDNSServer"
+	case ICMPv6OptCaptivePortal:
+		return "CaptivePortal"
 	default:
 		return fmt.Sprintf("Unknown(%d)", i)
 	}
@@ -159,6 +167,7 @@ func (i *ICMPv6Echo) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) er
 	}
 	i.Identifier = binary.BigEndian.Uint16(data[0:2])
 	i.SeqNumber = binary.BigEndian.Uint16(data[2:4])
+	i.BaseLayer = BaseLayer{data[:4], data[4:]}
 
 	return nil
 }
@@ -194,6 +203,8 @@ func (i *ICMPv6RouterSolicitation) DecodeFromBytes(data []byte, df gopacket.Deco
 		df.SetTruncated()
 		return errors.New("ICMP layer less then 4 bytes for ICMPv6 router solicitation")
 	}
+
+	i.BaseLayer = BaseLayer{data, nil} // assume no payload
 
 	// truncate old options
 	i.Options = i.Options[:0]
@@ -506,6 +517,8 @@ func (i ICMPv6Option) String() string {
 			i.Type,
 			lifetime,
 			strings.Join(ips, ":"))
+	case ICMPv6OptCaptivePortal:
+		return fmt.Sprintf("ICMPv6Option(%s:%s)", i.Type, bytes.TrimRight(i.Data, "\x00"))
 	}
 	return fmt.Sprintf("ICMPv6Option(%s:%s)", i.Type, hd)
 }

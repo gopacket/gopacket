@@ -64,10 +64,12 @@ type Sequence int64
 // uint32 space to be after any sequence in the last quarter of that space, thus
 // wrapping the uint32 space.
 func (s Sequence) Difference(t Sequence) int {
+	// The wrapped operand is unwrapped by a full turn of the uint32 space
+	// (uint32Max+1 == 1<<32), matching what Add does.
 	if s > uint32Max-uint32Max/4 && t < uint32Max/4 {
-		t += uint32Max
+		t += uint32Max + 1
 	} else if t > uint32Max-uint32Max/4 && s < uint32Max/4 {
-		s += uint32Max
+		s += uint32Max + 1
 	}
 	return int(t - s)
 }
@@ -235,10 +237,12 @@ type page struct {
 	bytes      []byte
 	seq        Sequence
 	prev, next *page
+	owner      *pageCache // the pageCache whose used count includes this page
 	buf        [pageBytes]byte
-	ac         AssemblerContext // only set for the first page of a packet
+	ac         AssemblerContext // context of the packet this page was cut from
 	seen       time.Time
 	start, end bool
+	first      bool // only set for the first page of a packet
 }
 
 func (p *page) getBytes() []byte {
@@ -275,7 +279,7 @@ func (p *page) getSeq() Sequence {
 	return p.seq
 }
 func (p *page) isPacket() bool {
-	return p.ac != nil
+	return p.first
 }
 func (p *page) String() string {
 	return fmt.Sprintf("page@%p{seq: %v, bytes:%d, -> nextSeq:%v} (prev:%p, next:%p)", p, p.seq, len(p.bytes), p.seq+Sequence(len(p.bytes)), p.prev, p.next)
@@ -323,6 +327,7 @@ func (lp *livePacket) convertToPages(pc *pageCache, skip int, ac AssemblerContex
 	current := first
 	current.prev = nil
 	first.ac = ac
+	first.first = true
 	numPages := 1
 	seq, bytes := lp.seq.Add(skip), lp.bytes[skip:]
 	for {
@@ -340,7 +345,8 @@ func (lp *livePacket) convertToPages(pc *pageCache, skip int, ac AssemblerContex
 		current.next = pc.next(ts)
 		current.next.prev = current
 		current = current.next
-		current.ac = nil
+		current.ac = ac
+		current.first = false
 		numPages++
 	}
 	return first, current, numPages
@@ -411,6 +417,7 @@ type halfconnection struct {
 	first, last       *page    // Doubly-linked list of out-of-order pages (seq > nextSeq)
 	nextSeq           Sequence // sequence number of in-order received bytes
 	ackSeq            Sequence
+	finSeq            Sequence // position of a FIN seen ahead of nextSeq, invalidSequence if none
 	created, lastSeen time.Time
 	stream            Stream
 	closed            bool
@@ -449,20 +456,32 @@ func (half *halfconnection) Dump() string {
 type connection struct {
 	key      key // client->server
 	c2s, s2c halfconnection
+	removed  bool // no longer in the StreamPool, waiting to be reused
 	mu       sync.Mutex
 }
 
 func (c *connection) reset(k key, s Stream, ts time.Time) {
 	c.key = k
+	c.removed = false
 	base := halfconnection{
 		nextSeq:  invalidSequence,
 		ackSeq:   invalidSequence,
+		finSeq:   invalidSequence,
 		created:  ts,
 		lastSeen: ts,
 		stream:   s,
 	}
 	c.c2s, c.s2c = base, base
 	c.c2s.dir, c.s2c.dir = TCPDirClientToServer, TCPDirServerToClient
+}
+
+// halves returns the half-connections of c oriented for k, which must be
+// c.key or its reverse.
+func (c *connection) halves(k key) (*halfconnection, *halfconnection) {
+	if c.key == k {
+		return &c.c2s, &c.s2c
+	}
+	return &c.s2c, &c.c2s
 }
 
 func (c *connection) lastSeen() time.Time {
@@ -596,7 +615,7 @@ func NewAssembler(pool *StreamPool) *Assembler {
 // Dump returns a short string describing the page usage of the Assembler
 func (a *Assembler) Dump() string {
 	s := ""
-	s += fmt.Sprintf("pageCache: used: %d:", a.pc.used)
+	s += fmt.Sprintf("pageCache: used: %d:", a.pc.used.Load())
 	return s
 }
 
@@ -647,15 +666,38 @@ func (a *Assembler) AssembleWithContext(netFlow gopacket.Flow, t *layers.TCP, ac
 	ci := ac.GetCaptureInfo()
 	timestamp := ci.Timestamp
 
-	conn, half, rev = a.connPool.getConnection(key, false, timestamp, t, ac)
-	if conn == nil {
-		if *debugLog {
-			log.Printf("%v got empty packet on otherwise empty connection", key)
+	// Loop until we hold the lock of a connection that is still in the pool
+	// under our key: another Assembler may remove the one we were handed,
+	// and the pool may reuse it for a different flow, between the lookup and
+	// the lock.  A SYN on a connection closed in both directions but kept in
+	// the pool (ReassemblyComplete returned false) starts a new connection
+	// on that 4-tuple.  This should loop 0-1 times for the VAST majority of
+	// cases.
+	for {
+		conn, half, rev = a.connPool.getConnection(key, false, timestamp, t, ac)
+		if conn == nil {
+			if *debugLog {
+				log.Printf("%v got empty packet on otherwise empty connection", key)
+			}
+			return
 		}
-		return
+		conn.mu.Lock()
+		if conn.removed || (conn.key != key && conn.key != key.Reverse()) {
+			conn.mu.Unlock()
+			continue
+		}
+		if t.SYN && conn.c2s.closed && conn.s2c.closed {
+			if *debugLog {
+				log.Printf("%v got SYN on closed connection, replacing it", key)
+			}
+			a.connPool.remove(conn)
+			conn.mu.Unlock()
+			continue
+		}
+		break
 	}
-	conn.mu.Lock()
 	defer conn.mu.Unlock()
+	half, rev = conn.halves(key)
 	if half.lastSeen.Before(timestamp) {
 		half.lastSeen = timestamp
 	}
@@ -676,6 +718,14 @@ func (a *Assembler) AssembleWithContext(netFlow gopacket.Flow, t *layers.TCP, ac
 		// this way is closed
 		if *debugLog {
 			log.Printf("%v got packet on closed half", key)
+		}
+		return
+	}
+	// A SYN on a synchronized half is answered with a challenge ACK and
+	// dropped by the receiver (RFC 5961): its payload is not stream data.
+	if t.SYN && half.nextSeq != invalidSequence {
+		if *debugLog {
+			log.Printf("%v got SYN on established half", key)
 		}
 		return
 	}
@@ -715,12 +765,34 @@ func (a *Assembler) AssembleWithContext(netFlow gopacket.Flow, t *layers.TCP, ac
 			if *debugLog {
 				log.Printf("%v gap in sequence numbers (%v, %v) diff %v, storing into connection", key, half.nextSeq, seq, diff)
 			}
+		} else if (t.RST && diff < 0) || (t.FIN && half.nextSeq.Difference(seq.Add(len(bytes))) < 0) {
+			// The RST/FIN lies before nextSeq: the receiver drops such a
+			// segment as out of window, so it must not end the stream.
+			if *debugLog {
+				log.Printf("%v ignoring RST/FIN before nextSeq (%v, %v)", key, seq, half.nextSeq)
+			}
+			return
 		} else {
 			if *debugLog {
 				log.Printf("%v found contiguous data (%v, %v), returning immediately: len:%d", key, seq, half.nextSeq, len(bytes))
 			}
 			action.queue = false
 		}
+	}
+
+	// A RST that is not at nextSeq is dropped by the receiver (RFC 5961):
+	// never queue it as the end of the stream.
+	if t.RST && action.queue {
+		if *debugLog {
+			log.Printf("%v ignoring out-of-order RST", key)
+		}
+		return
+	}
+
+	// A FIN queued ahead of the stream is not stored when it has no payload,
+	// so remember where it ends the stream.
+	if t.FIN && action.queue {
+		half.finSeq = seq.Add(len(bytes))
 	}
 
 	action = a.handleBytes(bytes, seq, half, t.SYN, t.RST || t.FIN, action, ac)
@@ -966,9 +1038,9 @@ func (a *Assembler) handleBytes(bytes []byte, seq Sequence, half *halfconnection
 	if action.queue {
 		a.checkOverlap(half, true, ac)
 		if (a.MaxBufferedPagesPerConnection > 0 && half.pages >= a.MaxBufferedPagesPerConnection) ||
-			(a.MaxBufferedPagesTotal > 0 && a.pc.used >= a.MaxBufferedPagesTotal) {
+			(a.MaxBufferedPagesTotal > 0 && int(a.pc.used.Load()) >= a.MaxBufferedPagesTotal) {
 			if *debugLog {
-				log.Printf("hit max buffer size: %+v, %v, %v", a.AssemblerOptions, half.pages, a.pc.used)
+				log.Printf("hit max buffer size: %+v, %v, %v", a.AssemblerOptions, half.pages, a.pc.used.Load())
 			}
 			action.queue = false
 			a.addNextFromConn(half)
@@ -1009,6 +1081,12 @@ func (a *Assembler) buildSG(half *halfconnection) (bool, Sequence) {
 	saved := a.addPending(half, a.ret[0].getSeq())
 	// Append continuous bytes
 	nextSeq := a.addContiguous(half, last)
+
+	// The data reached a FIN that arrived ahead of it: this chunk is the end.
+	if half.finSeq != invalidSequence && nextSeq == half.finSeq {
+		markEnd(a.ret[len(a.ret)-1])
+		half.finSeq = invalidSequence
+	}
 	a.cacheSG.all = a.ret
 	a.cacheSG.Direction = half.dir
 	a.cacheSG.Skip = skip
@@ -1017,6 +1095,16 @@ func (a *Assembler) buildSG(half *halfconnection) (bool, Sequence) {
 	a.setStatsToSG(half)
 	a.dump("after buildSG", half)
 	return a.ret[len(a.ret)-1].isEnd(), nextSeq
+}
+
+// markEnd flags a byteContainer as the last one of its stream.
+func markEnd(bc byteContainer) {
+	switch c := bc.(type) {
+	case *page:
+		c.end = true
+	case *livePacket:
+		c.end = true
+	}
 }
 
 func (a *Assembler) cleanSG(half *halfconnection, ac AssemblerContext) {
@@ -1072,14 +1160,15 @@ func (a *Assembler) cleanSG(half *halfconnection, ac AssemblerContext) {
 	half.saved = nil
 	var saved *page
 	for _, r := range a.cacheSG.all[ndx:] {
-		preConvertLen := r.length()
 		first, last, nb := r.convertToPages(a.pc, skip, ac)
 
-		// Update skip count as we move from one container to the next.
-		if delta := preConvertLen - r.length(); delta > skip {
-			skip = 0
-		} else {
-			skip -= delta
+		// skip is an offset into the first kept container only.
+		skip = 0
+
+		// Pages cut from the live packet are new: count them, as every
+		// release of a saved page is counted.
+		if _, live := r.(*livePacket); live {
+			half.pages += nb
 		}
 
 		if half.saved == nil {
@@ -1134,7 +1223,7 @@ func (a *Assembler) addPending(half *halfconnection, firstSeq Sequence) int {
 		var next *page
 		for p := half.saved; p != nil; p = next {
 			next = p.next
-			p.release(a.pc)
+			half.pages -= p.release(a.pc)
 		}
 		half.saved = nil
 		ret = []byteContainer{}
@@ -1201,11 +1290,22 @@ func (a *Assembler) closeHalfConnection(conn *connection, half *halfconnection) 
 		log.Printf("%v closing", conn)
 	}
 	half.closed = true
-	for p := half.first; p != nil; p = p.next {
+
+	var next *page
+	for p := half.first; p != nil; p = next {
 		// FIXME: it should be already empty
+		next = p.next
 		a.pc.replace(p)
 		half.pages--
 	}
+
+	// Pages kept for the Stream are of no use once the half is closed.
+	for p := half.saved; p != nil; p = next {
+		next = p.next
+		half.pages -= p.release(a.pc)
+	}
+	half.saved = nil
+
 	if conn.s2c.closed && conn.c2s.closed {
 		if half.stream.ReassemblyComplete(nil) { //FIXME: which context to pass ?
 			a.connPool.remove(conn)
@@ -1256,6 +1356,11 @@ type FlushOptions struct {
 // otherwise it will wait until the next FlushCloseOlderThan to see if bytes
 // [25-30) come in.
 //
+// Bytes are always pushed in sequence order, so a set of bytes is considered at
+// least as old as the sets that follow it: if the timestamp of [30-50) is older
+// than the passed-in time, [15-20) and [20-25) are pushed along with it, however
+// recently they were received.
+//
 // Returns the number of connections flushed, and of those, the number closed
 // because of the flush.
 func (a *Assembler) FlushWithOptions(opt FlushOptions) (flushed, closed int) {
@@ -1263,8 +1368,12 @@ func (a *Assembler) FlushWithOptions(opt FlushOptions) (flushed, closed int) {
 	closes := 0
 	flushes := 0
 	for _, conn := range conns {
-		remove := false
 		conn.mu.Lock()
+		// Another Assembler may have removed it since the snapshot.
+		if conn.removed {
+			conn.mu.Unlock()
+			continue
+		}
 		for _, half := range []*halfconnection{&conn.s2c, &conn.c2s} {
 			flushed, closed := a.flushClose(conn, half, opt.T, opt.TC)
 			if flushed {
@@ -1275,12 +1384,9 @@ func (a *Assembler) FlushWithOptions(opt FlushOptions) (flushed, closed int) {
 			}
 		}
 		if conn.s2c.closed && conn.c2s.closed && conn.s2c.lastSeen.Before(opt.TC) && conn.c2s.lastSeen.Before(opt.TC) {
-			remove = true
-		}
-		conn.mu.Unlock()
-		if remove {
 			a.connPool.remove(conn)
 		}
+		conn.mu.Unlock()
 	}
 	return flushes, closes
 }
@@ -1294,6 +1400,13 @@ func (a *Assembler) flushClose(conn *connection, half *halfconnection, t time.Ti
 	flushed, closed := false, false
 	if half.closed {
 		return flushed, closed
+	}
+	// Pages are sorted by sequence number, not by age, and can only be pushed
+	// in that order: a page must not wait longer than the ones queued behind it.
+	for p := half.last; p != nil && p.prev != nil; p = p.prev {
+		if p.seen.Before(p.prev.seen) {
+			p.prev.seen = p.seen
+		}
 	}
 	for half.first != nil && half.first.seen.Before(t) {
 		flushed = true
@@ -1319,6 +1432,11 @@ func (a *Assembler) FlushAll() (closed int) {
 	closed = len(conns)
 	for _, conn := range conns {
 		conn.mu.Lock()
+		// Another Assembler may have removed it since the snapshot.
+		if conn.removed {
+			conn.mu.Unlock()
+			continue
+		}
 		for _, half := range []*halfconnection{&conn.s2c, &conn.c2s} {
 			for !half.closed {
 				a.skipFlush(conn, half)

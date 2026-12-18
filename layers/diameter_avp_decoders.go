@@ -6,8 +6,20 @@ import (
 	"fmt"
 )
 
+// maxDiameterGroupedDepth bounds how far decodeDiameterAVP descends into
+// nested Grouped AVPs. Real messages nest two or three levels; a crafted
+// message can nest thousands, and each level copies the remaining payload.
+const maxDiameterGroupedDepth = 32
+
 // decodeDiameterAVP decodes a single AVP and returns it along with bytes consumed
 func decodeDiameterAVP(data []byte) (DiameterAVP, int, error) {
+	return decodeDiameterAVPDepth(data, 0)
+}
+
+// decodeDiameterAVPDepth is decodeDiameterAVP with the current Grouped
+// nesting depth. Past maxDiameterGroupedDepth the AVP keeps its raw Data and
+// is not descended into.
+func decodeDiameterAVPDepth(data []byte, depth int) (DiameterAVP, int, error) {
 	if len(data) < 8 {
 		return DiameterAVP{}, 0, errors.New("AVP too short")
 	}
@@ -48,8 +60,23 @@ func decodeDiameterAVP(data []byte) (DiameterAVP, int, error) {
 		paddedLength = avp.Length + (4 - avp.Length%4)
 	}
 
-	if uint32(len(data)) < paddedLength {
-		return DiameterAVP{}, 0, fmt.Errorf("AVP data truncated: expected %d bytes, got %d", paddedLength, len(data))
+	// The padding is not counted in AVP Length (RFC 6733 section 4), so an
+	// AVP is complete once its own bytes are present; the last AVP of a
+	// message or group may end without it.
+	if uint32(len(data)) < avp.Length {
+		return DiameterAVP{}, 0, fmt.Errorf("AVP data truncated: expected %d bytes, got %d", avp.Length, len(data))
+	}
+	if paddedLength > uint32(len(data)) {
+		paddedLength = uint32(len(data))
+	}
+
+	// Reject an AVP whose declared Length cannot cover its own header. The
+	// earlier "avp.Length < 8" check uses the non-vendor header size, but when
+	// the Vendor flag is set headerSize is 12, so a Length of 8..11 would make
+	// the dataLength subtraction below underflow the uint32 and request a
+	// multi-gigabyte allocation.
+	if avp.Length < uint32(headerSize) {
+		return DiameterAVP{}, 0, fmt.Errorf("invalid AVP length: %d, smaller than header size %d", avp.Length, headerSize)
 	}
 
 	// Extract AVP data
@@ -59,11 +86,11 @@ func decodeDiameterAVP(data []byte) (DiameterAVP, int, error) {
 
 	// Check if this is a Grouped AVP and decode sub-AVPs
 	// Use vendor-aware type detection
-	if avpType, ok := GetDiameterAVPType(avp.Code, avp.VendorID); ok && avpType == DiameterAVPTypeGrouped {
+	if avpType, ok := GetDiameterAVPType(avp.Code, avp.VendorID); ok && avpType == DiameterAVPTypeGrouped && depth < maxDiameterGroupedDepth {
 		avp.GroupedAVPs = []DiameterAVP{}
 		subAVPData := avp.Data
 		for len(subAVPData) >= 8 {
-			subAVP, consumed, err := decodeDiameterAVP(subAVPData)
+			subAVP, consumed, err := decodeDiameterAVPDepth(subAVPData, depth+1)
 			if err != nil {
 				break
 			}

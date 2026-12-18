@@ -39,6 +39,26 @@ type NgReaderOptions struct {
 // DefaultNgReaderOptions provides sane defaults for a pcapng reader.
 var DefaultNgReaderOptions = NgReaderOptions{}
 
+// Limits on what the reader keeps in memory: of a section its interfaces, name
+// records and decryption secrets, of a packet its options. In the file these
+// are small, 20 bytes for an interface and one for an empty name, and in
+// memory many times that, so the file can't be left to decide how many are
+// kept. What is over a limit is read and dropped, which keeps the reader in
+// step with the file. It is not an error: there would be one for every block
+// over the limit, and gopacket.PacketSource sleeps and retries after each.
+const (
+	ngMaxInterfaceBytes = 16 << 20 // interfaces of a section, with their strings
+	ngMaxNameBytes      = 16 << 20 // name records of a section
+	ngMaxSecretBytes    = 16 << 20 // decryption secrets of a section
+	ngMaxPacketOptions  = 1024     // comments of a packet, and so for hashes and verdicts
+
+	// what an entry is charged on top of its strings or payload
+	ngInterfaceSize  = 256 // NgInterface
+	ngNameRecordSize = 96  // NgNameRecord and its address
+	ngNameSize       = 16  // string header of a name
+	ngSecretSize     = 64  // decryptionSecret
+)
+
 // NgReader wraps an underlying bufio.NgReader to read packet data in pcapng.
 type NgReader struct {
 	r                 *bufio.Reader
@@ -58,6 +78,10 @@ type NgReader struct {
 	bigEndian         bool
 	decryptionSecrets []decryptionSecret
 	nameRecords       []NgNameRecord
+	ifaceBytes        int  // charged to ngMaxInterfaceBytes in this section
+	ifacesFull        bool // an interface of this section was dropped
+	nameBytes         int  // charged to ngMaxNameBytes in this section
+	secretBytes       int  // charged to ngMaxSecretBytes in this section
 }
 
 // NewNgReader initializes a new reader, reads the first section header, and if necessary according to the options the first interface.
@@ -87,7 +111,7 @@ func NewNgReader(r io.Reader, options NgReaderOptions) (*NgReader, error) {
 			return nil, err
 		}
 
-		reader.r = bufio.NewReader(gzipReader)
+		reader.r = bufio.NewReader(&eofAfterError{r: gzipReader})
 	}
 
 	// pcapng _must_ start with a section header
@@ -125,6 +149,16 @@ func (r *NgReader) readBytes(buffer []byte) (uint, error) {
 	return n, nil
 }
 
+// readLarge reads n bytes from the file into a slice that grows as the bytes
+// arrive. See readFull for why the length isn't trusted.
+func (r *NgReader) readLarge(n int) ([]byte, error) {
+	data, err := readFull(r.r, n)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return data, err
+}
+
 func (r *NgReader) discard(length int) error {
 	if _, err := r.r.Discard(length); err != nil {
 		if err == io.EOF {
@@ -134,6 +168,38 @@ func (r *NgReader) discard(length int) error {
 	}
 	r.currentBlock.length -= uint32(length)
 	return nil
+}
+
+// ngBlockTrailerSize is the size of the block total length that ends every block.
+const ngBlockTrailerSize = 4
+
+// checkBlock returns an error if the current block doesn't have n more bytes in front of its trailing block length.
+// Every read inside a block must pass it first, fixed size parts included: the lengths come from the file, and a read
+// past the end of the block consumes the following blocks and wraps the remaining length.
+func (r *NgReader) checkBlock(n uint64) error {
+	if n+ngBlockTrailerSize <= uint64(r.currentBlock.length) {
+		return nil
+	}
+	return r.blockTooShort(n)
+}
+
+// blockTooShort skips what is left of the current block, so that the next read starts at the following block, and
+// returns the error of checkBlock. It is a function of its own to keep checkBlock inlineable.
+func (r *NgReader) blockTooShort(n uint64) error {
+	err := fmt.Errorf("Block of type %#x is too short: %d bytes needed, %d left including the trailing block length", uint32(r.currentBlock.typ), n, r.currentBlock.length)
+	if discardErr := r.discard(int(r.currentBlock.length)); discardErr != nil {
+		return discardErr
+	}
+	return err
+}
+
+// unknownInterface skips what is left of the current block, which names an interface the section doesn't have, and
+// returns the error for it. Returning in mid block would have the reader parse the rest of the block as block headers.
+func (r *NgReader) unknownInterface(id int) error {
+	if err := r.discard(int(r.currentBlock.length)); err != nil {
+		return err
+	}
+	return fmt.Errorf("Interface id %d not present in section (have only %d interfaces)", id, len(r.ifaces))
 }
 
 // The following functions make the binary.* functions inlineable (except for getUint64, which is too big, but not in any hot path anyway)
@@ -183,9 +249,17 @@ func (r *NgReader) readBlock() error {
 		} else {
 			return errors.New("Wrong byte order value in Section Header")
 		}
+		// As below, and 4 more for the byteOrderMagic
+		if r.getUint32(r.buf[4:8]) < 16 {
+			return fmt.Errorf("Block total length %d is too short", r.getUint32(r.buf[4:8]))
+		}
 		// Set length to remaining length (length - (type + lengthfield = 8) - 4 for byteOrderMagic)
 		r.currentBlock.length = r.getUint32(r.buf[4:8]) - 8 - 4
 		return nil
+	}
+	// A block has at least its type, its length and the trailing length (12 bytes). Less would wrap the remaining length
+	if r.getUint32(r.buf[4:8]) < 12 {
+		return fmt.Errorf("Block total length %d is too short", r.getUint32(r.buf[4:8]))
 	}
 	// Set length to remaining length (length - (type + lengthfield = 8)
 	r.currentBlock.length = r.getUint32(r.buf[4:8]) - 8
@@ -198,6 +272,9 @@ func (r *NgReader) readOption() error {
 		// no more options
 		r.currentOption.code = ngOptionCodeEndOfOptions
 		return nil
+	}
+	if err := r.checkBlock(4); err != nil {
+		return err
 	}
 	if _, err := r.readBytes(r.buf[:4]); err != nil {
 		return err
@@ -212,6 +289,9 @@ func (r *NgReader) readOption() error {
 		return nil
 	}
 	if length != 0 {
+		if err := r.checkBlock(uint64(length)); err != nil {
+			return err
+		}
 		if length < uint16(cap(r.currentOption.value)) {
 			r.currentOption.value = r.currentOption.value[:length]
 		} else {
@@ -229,8 +309,19 @@ func (r *NgReader) readOption() error {
 			}
 		}
 		r.currentBlock.length -= uint32(length)
+	} else {
+		// an empty option has an empty value; don't hand out the previous option's bytes again
+		r.currentOption.value = r.currentOption.value[:0]
 	}
 	return nil
+}
+
+// optionTooShort reports whether the value of the current option is shorter
+// than min bytes. Consumers of fixed size options must call this before
+// indexing the value, and skip the option if it is rather than fail the
+// block: a short option used to be read from stale buffer bytes, or panic.
+func (r *NgReader) optionTooShort(min int) bool {
+	return len(r.currentOption.value) < min
 }
 
 // readSectionHeader parses the full section header and implements section skipping in case of version mismatch
@@ -243,14 +334,24 @@ func (r *NgReader) readSectionHeader() error {
 		}
 		r.options.SectionEndCallback(interfaces, r.sectionInfo)
 	}
-	// clear interfaces, decryption secrets and name records
+	// clear interfaces, decryption secrets and name records. Truncating alone
+	// would leave what they hold in the backing arrays, where it stays alive.
+	clear(r.ifaces)
+	clear(r.decryptionSecrets)
+	clear(r.nameRecords)
 	r.ifaces = r.ifaces[:0]
 	r.decryptionSecrets = r.decryptionSecrets[:0]
 	r.nameRecords = r.nameRecords[:0]
+	r.ifaceBytes, r.ifacesFull = 0, false
+	r.nameBytes = 0
+	r.secretBytes = 0
 	r.activeSection = false
 
 RESTART:
 	// read major, minor, section length
+	if err := r.checkBlock(12); err != nil {
+		return err
+	}
 	if _, err := r.readBytes(r.buf[:12]); err != nil {
 		return err
 	}
@@ -374,6 +475,9 @@ func (r *NgReader) firstInterface() error {
 
 // readInterfaceDescriptor parses an interface descriptor, prepares timing calculation, and adds the interface details to the current list
 func (r *NgReader) readInterfaceDescriptor() error {
+	if err := r.checkBlock(8); err != nil {
+		return err
+	}
 	if _, err := r.readBytes(r.buf[:8]); err != nil {
 		return err
 	}
@@ -397,13 +501,22 @@ OPTIONS:
 		case ngOptionCodeInterfaceDescription:
 			intf.Description = string(r.currentOption.value)
 		case ngOptionCodeInterfaceFilter:
+			if r.optionTooShort(1) {
+				continue
+			}
 			// ignore filter type (first byte) since it is not specified
 			intf.Filter = string(r.currentOption.value[1:])
 		case ngOptionCodeInterfaceOS:
 			intf.OS = string(r.currentOption.value)
 		case ngOptionCodeInterfaceTimestampOffset:
+			if r.optionTooShort(8) {
+				continue
+			}
 			intf.TimestampOffset = r.getUint64(r.currentOption.value[:8])
 		case ngOptionCodeInterfaceTimestampResolution:
+			if r.optionTooShort(1) {
+				continue
+			}
 			intf.TimestampResolution = NgResolution(r.currentOption.value[0])
 		}
 	}
@@ -417,9 +530,18 @@ OPTIONS:
 	//parse options
 	if intf.TimestampResolution.Binary() {
 		//negative power of 2
+		if intf.TimestampResolution.Exponent() > 63 {
+			// 2^64 and above do not fit in secondMask
+			return fmt.Errorf("Timestamp resolution 2^-%d is too high", intf.TimestampResolution.Exponent())
+		}
 		intf.secondMask = 1 << intf.TimestampResolution.Exponent()
 	} else {
 		//negative power of 10
+		if intf.TimestampResolution.Exponent() > 63 {
+			// 10^64 and above wrap secondMask to 0. 10^20 to 10^63 overflow
+			// it too, but were always accepted, so they still are.
+			return fmt.Errorf("Timestamp resolution 10^-%d is too high", intf.TimestampResolution.Exponent())
+		}
 		intf.secondMask = 1
 		for j := uint8(0); j < intf.TimestampResolution.Exponent(); j++ {
 			intf.secondMask *= 10
@@ -432,6 +554,15 @@ OPTIONS:
 	} else {
 		intf.scaleDown = intf.secondMask / 1e9
 	}
+	// An interface that does not fit is dropped, and so is every later one of
+	// the section, since the ids of those kept have to stay right. A packet of
+	// a dropped interface fails like any packet whose interface id is unknown.
+	size := ngInterfaceSize + len(intf.Name) + len(intf.Comment) + len(intf.Description) + len(intf.Filter) + len(intf.OS)
+	if r.ifacesFull || r.ifaceBytes+size > ngMaxInterfaceBytes {
+		r.ifacesFull = true
+		return nil
+	}
+	r.ifaceBytes += size
 	r.ifaces = append(r.ifaces, intf)
 	return nil
 }
@@ -444,6 +575,9 @@ func (r *NgReader) convertTime(ifaceID int, ts uint64) (int64, int64) {
 
 // readInterfaceStatistics updates the statistics of the given interface
 func (r *NgReader) readInterfaceStatistics() error {
+	if err := r.checkBlock(12); err != nil {
+		return err
+	}
 	if _, err := r.readBytes(r.buf[:12]); err != nil {
 		return err
 	}
@@ -451,9 +585,10 @@ func (r *NgReader) readInterfaceStatistics() error {
 	ifaceID := int(r.getUint32(r.buf[:4]))
 	ts := uint64(r.getUint32(r.buf[4:8]))<<32 | uint64(r.getUint32(r.buf[8:12]))
 	if int(ifaceID) >= len(r.ifaces) {
-		return fmt.Errorf("Interface id %d not present in section (have only %d interfaces)", ifaceID, len(r.ifaces))
+		return r.unknownInterface(ifaceID)
 	}
 	stats := &r.ifaces[ifaceID].Statistics
+	r.ifaceBytes -= len(stats.Comment)
 	*stats = ngEmptyStatistics
 	stats.LastUpdate = time.Unix(r.convertTime(ifaceID, ts)).UTC()
 
@@ -466,16 +601,34 @@ OPTIONS:
 		case ngOptionCodeEndOfOptions:
 			break OPTIONS
 		case ngOptionCodeComment:
+			// the comment is kept with the interface, and charged like its strings
+			size := len(r.currentOption.value) - len(stats.Comment)
+			if r.ifaceBytes+size > ngMaxInterfaceBytes {
+				continue
+			}
+			r.ifaceBytes += size
 			stats.Comment = string(r.currentOption.value)
 		case ngOptionCodeInterfaceStatisticsStartTime:
+			if r.optionTooShort(8) {
+				continue
+			}
 			ts = uint64(r.getUint32(r.currentOption.value[:4]))<<32 | uint64(r.getUint32(r.currentOption.value[4:8]))
 			stats.StartTime = time.Unix(r.convertTime(ifaceID, ts)).UTC()
 		case ngOptionCodeInterfaceStatisticsEndTime:
+			if r.optionTooShort(8) {
+				continue
+			}
 			ts = uint64(r.getUint32(r.currentOption.value[:4]))<<32 | uint64(r.getUint32(r.currentOption.value[4:8]))
 			stats.EndTime = time.Unix(r.convertTime(ifaceID, ts)).UTC()
 		case ngOptionCodeInterfaceStatisticsInterfaceReceived:
+			if r.optionTooShort(8) {
+				continue
+			}
 			stats.PacketsReceived = r.getUint64(r.currentOption.value[:8])
 		case ngOptionCodeInterfaceStatisticsInterfaceDropped:
+			if r.optionTooShort(8) {
+				continue
+			}
 			stats.PacketsDropped = r.getUint64(r.currentOption.value[:8])
 		}
 	}
@@ -500,19 +653,25 @@ FIND_PACKET:
 		}
 		switch r.currentBlock.typ {
 		case ngBlockTypeEnhancedPacket:
+			if err := r.checkBlock(20); err != nil {
+				return err
+			}
 			if _, err := r.readBytes(r.buf[:20]); err != nil {
 				return err
 			}
 			r.currentBlock.length -= 20
 			r.ci.InterfaceIndex = int(r.getUint32(r.buf[:4]))
 			if r.ci.InterfaceIndex >= len(r.ifaces) {
-				return fmt.Errorf("Interface id %d not present in section (have only %d interfaces)", r.ci.InterfaceIndex, len(r.ifaces))
+				return r.unknownInterface(r.ci.InterfaceIndex)
 			}
 			r.ci.Timestamp = time.Unix(r.convertTime(r.ci.InterfaceIndex, uint64(r.getUint32(r.buf[4:8]))<<32|uint64(r.getUint32(r.buf[8:12])))).UTC()
 			r.ci.CaptureLength = int(r.getUint32(r.buf[12:16]))
 			r.ci.Length = int(r.getUint32(r.buf[16:20]))
 			break FIND_PACKET
 		case ngBlockTypeSimplePacket:
+			if err := r.checkBlock(4); err != nil {
+				return err
+			}
 			if _, err := r.readBytes(r.buf[:4]); err != nil {
 				return err
 			}
@@ -526,6 +685,13 @@ FIND_PACKET:
 			}
 			if r.ifaces[0].SnapLength != 0 && uint32(r.ci.CaptureLength) > r.ifaces[0].SnapLength {
 				r.ci.CaptureLength = int(r.ifaces[0].SnapLength)
+			}
+			// A Simple Packet Block has no captured length: it is what the
+			// block holds. A writer that cut the packet without stating a
+			// snaplen leaves less than the original length, so stop at the
+			// trailing block length instead of reading into the next block.
+			if held := int(r.currentBlock.length) - ngBlockTrailerSize; r.ci.CaptureLength > held {
+				r.ci.CaptureLength = held
 			}
 			break FIND_PACKET
 		case ngBlockTypeInterfaceDescriptor:
@@ -541,13 +707,16 @@ FIND_PACKET:
 				return err
 			}
 		case ngBlockTypePacket:
+			if err := r.checkBlock(20); err != nil {
+				return err
+			}
 			if _, err := r.readBytes(r.buf[:20]); err != nil {
 				return err
 			}
 			r.currentBlock.length -= 20
 			r.ci.InterfaceIndex = int(r.getUint16(r.buf[0:2]))
 			if r.ci.InterfaceIndex >= len(r.ifaces) {
-				return fmt.Errorf("Interface id %d not present in section (have only %d interfaces)", r.ci.InterfaceIndex, len(r.ifaces))
+				return r.unknownInterface(r.ci.InterfaceIndex)
 			}
 			r.ci.Timestamp = time.Unix(r.convertTime(r.ci.InterfaceIndex, uint64(r.getUint32(r.buf[4:8]))<<32|uint64(r.getUint32(r.buf[8:12])))).UTC()
 			r.ci.CaptureLength = int(r.getUint32(r.buf[12:16]))
@@ -591,12 +760,21 @@ OPTIONS:
 		case ngOptionCodeEndOfOptions:
 			break OPTIONS
 		case ngOptionCodeComment:
+			if len(opts.Comments) >= ngMaxPacketOptions {
+				continue
+			}
 			opts.Comments = append(opts.Comments, string(r.currentOption.value))
 		case ngOptionCodeEpbFlags:
+			if r.optionTooShort(4) {
+				continue
+			}
 			flags := NgEpbFlags{}
 			flags.FromUint32(binary.LittleEndian.Uint32(r.currentOption.value))
 			opts.Flags = &flags
 		case ngOptionCodeEpbHash:
+			if r.optionTooShort(1) || len(opts.Hashes) >= ngMaxPacketOptions {
+				continue
+			}
 			v := make([]byte, len(r.currentOption.value)-1)
 			copy(v, r.currentOption.value[1:])
 			opts.Hashes = append(opts.Hashes, NgEpbHash{
@@ -604,15 +782,27 @@ OPTIONS:
 				Hash:      v,
 			})
 		case ngOptionCodeEpbDropCount:
+			if r.optionTooShort(8) {
+				continue
+			}
 			v := binary.LittleEndian.Uint64(r.currentOption.value)
 			opts.DropCount = &v
 		case ngOptionCodeEpbPacketID:
+			if r.optionTooShort(8) {
+				continue
+			}
 			v := binary.LittleEndian.Uint64(r.currentOption.value)
 			opts.PacketID = &v
 		case ngOptionCodeEpbQueue:
+			if r.optionTooShort(4) {
+				continue
+			}
 			v := binary.LittleEndian.Uint32(r.currentOption.value)
 			opts.Queue = &v
 		case ngOptionCodeEpbVerdict:
+			if r.optionTooShort(1) || len(opts.Verdicts) >= ngMaxPacketOptions {
+				continue
+			}
 			v := make([]byte, len(r.currentOption.value)-1)
 			copy(v, r.currentOption.value[1:])
 			opts.Verdicts = append(opts.Verdicts, NgEpbVerdict{
@@ -642,8 +832,16 @@ func (r *NgReader) ReadPacketDataWithOptions() (data []byte, ci gopacket.Capture
 		ci.AncillaryData = make([]interface{}, 1)
 		ci.AncillaryData[0] = r.ancil[0]
 	}
-	data = make([]byte, r.ci.CaptureLength)
-	if _, err = r.readBytes(data); err != nil {
+	if err = r.checkBlock(uint64(uint32(r.ci.CaptureLength))); err != nil {
+		return
+	}
+	if eagerRead(r.ci.CaptureLength) {
+		data = make([]byte, r.ci.CaptureLength)
+		_, err = r.readBytes(data)
+	} else {
+		data, err = r.readLarge(r.ci.CaptureLength)
+	}
+	if err != nil {
 		return
 	}
 	r.currentBlock.length -= uint32(r.ci.CaptureLength)
@@ -688,15 +886,21 @@ func (r *NgReader) ZeroCopyReadPacketDataWithOptions() (data []byte, ci gopacket
 	if r.options.WantMixedLinkType {
 		ci.AncillaryData = r.ancil[:]
 	}
-	if cap(r.packetBuf) < ci.CaptureLength {
-		snaplen := int(r.ifaces[ci.InterfaceIndex].SnapLength)
-		if snaplen < ci.CaptureLength {
-			snaplen = ci.CaptureLength
-		}
-		r.packetBuf = make([]byte, snaplen)
+	if err = r.checkBlock(uint64(uint32(r.ci.CaptureLength))); err != nil {
+		return
 	}
-	data = r.packetBuf[:ci.CaptureLength]
-	if _, err = r.readBytes(data); err != nil {
+	if eagerRead(ci.CaptureLength) {
+		if cap(r.packetBuf) < ci.CaptureLength {
+			snaplen := int(r.ifaces[ci.InterfaceIndex].SnapLength)
+			r.packetBuf = make([]byte, bufferSize(snaplen, ci.CaptureLength))
+		}
+		data = r.packetBuf[:ci.CaptureLength]
+		_, err = r.readBytes(data)
+	} else {
+		data, err = r.readLarge(ci.CaptureLength)
+		r.packetBuf = data
+	}
+	if err != nil {
 		return
 	}
 	r.currentBlock.length -= uint32(r.ci.CaptureLength)
@@ -740,8 +944,10 @@ func (r *NgReader) NInterfaces() int {
 }
 
 // Resolution returns the timestamp resolution of acquired timestamps before scaling to NanosecondTimestampResolution.
+// This is only valid, if WantMixedLinkType is false. The zero value is returned if the current section has no interface,
+// which is the case after a section header at the end of the file or after a read error inside a section header.
 func (r *NgReader) Resolution() gopacket.TimestampResolution {
-	if r.options.WantMixedLinkType {
+	if r.options.WantMixedLinkType || len(r.ifaces) == 0 {
 		return gopacket.TimestampResolution{}
 	}
 	return r.ifaces[0].Resolution()

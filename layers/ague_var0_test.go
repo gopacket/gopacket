@@ -10,6 +10,7 @@
 package layers
 
 import (
+	"bytes"
 	"encoding/hex"
 	"net"
 	"testing"
@@ -109,4 +110,78 @@ func TestIPv4OverAGUEVar0Encode(t *testing.T) {
 	// if got, want := b.Bytes(), testPacketAGUEVar0``; !reflect.DeepEqual(want, got) {
 	// 	t.Errorf("Encoding mismatch, \nwant: %v\ngot %v\n", want, got)
 	// }
+}
+
+// Variant 1 has no GUE header: the UDP payload is the IP packet itself, so a
+// variant 0 decoder must not read its first bytes as Hlen and protocol.
+// Variants 2 and 3 are not defined.
+func TestAGUEVar0RejectsOtherVariants(t *testing.T) {
+	for variant := byte(1); variant < 4; variant++ {
+		data := []byte{variant << 6, byte(IPProtocolIPv4), 0x00, 0x00, 0x45, 0x00}
+		if err := (&AGUEVar0{}).DecodeFromBytes(data, gopacket.NilDecodeFeedback); err == nil {
+			t.Errorf("variant %d decoded as AGUEVar0", variant)
+		}
+	}
+}
+
+// Hlen counts 32-bit words, both when decoding and when serializing.
+func TestAGUEVar0HlenCountsWords(t *testing.T) {
+	// Header as sent by a Linux tunnel with "encap gue encap-remcsum": Hlen 2,
+	// private flags followed by the remote checksum offload start and offset.
+	ext := []byte{0x80, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x24}
+	inner := []byte{0x45, 0x00, 0x00, 0x14}
+	data := append(append([]byte{0x02, 0x04, 0x00, 0x01}, ext...), inner...)
+
+	var gue AGUEVar0
+	if err := gue.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatalf("Failed to decode: %v", err)
+	}
+	if !bytes.Equal(gue.Extensions, ext) {
+		t.Errorf("Extensions mismatch, \nwant: %v\ngot %v\n", ext, gue.Extensions)
+	}
+	if !bytes.Equal(gue.LayerPayload(), inner) {
+		t.Errorf("Payload mismatch, \nwant: %v\ngot %v\n", inner, gue.LayerPayload())
+	}
+
+	b := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(b, gopacket.SerializeOptions{}, &gue, gopacket.Payload(inner)); err != nil {
+		t.Fatalf("Unable to serialize: %v", err)
+	}
+	if !bytes.Equal(b.Bytes(), data) {
+		t.Errorf("Encoding mismatch, \nwant: %v\ngot %v\n", data, b.Bytes())
+	}
+
+	// One byte short of the header length that Hlen announces.
+	if err := gue.DecodeFromBytes(data[:len(data)-len(inner)-1], gopacket.NilDecodeFeedback); err == nil {
+		t.Error("Decoding a header shorter than Hlen should fail")
+	}
+
+	// Extensions that do not fit the 5-bit word count cannot be serialized.
+	for _, n := range []int{2, 128} {
+		gue.Extensions = make([]byte, n)
+		if err := gue.SerializeTo(gopacket.NewSerializeBuffer(), gopacket.SerializeOptions{}); err == nil {
+			t.Errorf("Serializing %d bytes of extensions should fail", n)
+		}
+	}
+}
+
+// TestAGUEVar0ControlMessage leaves the body of a control message (C bit
+// set) as payload: the second byte is then a control type, not an IP
+// protocol number.
+func TestAGUEVar0ControlMessage(t *testing.T) {
+	data := []byte{0x20, 0x04, 0x00, 0x00, 0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2}
+	l := &AGUEVar0{}
+	if err := l.DecodeFromBytes(data, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if !l.C {
+		t.Fatal("C bit not decoded")
+	}
+	if got := l.NextLayerType(); got != gopacket.LayerTypePayload {
+		t.Errorf("control message next layer is %v, want Payload", got)
+	}
+	p := gopacket.NewPacket(data, LayerTypeAGUEVar0, gopacket.Default)
+	if p.Layer(LayerTypeIPv4) != nil {
+		t.Error("control message body decoded as IPv4")
+	}
 }

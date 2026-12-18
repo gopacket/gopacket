@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -273,6 +274,86 @@ var testPacketInvalidContentLengthMaxedout = []byte(
 		"\r\n",
 )
 
+// TestPacket whose CSeq, Contact and Content-Length headers are spread over
+// multiple lines (RFC 3261 - 7.3.1)
+var testPacketSIPOnlyResponseFoldedHeaders = []byte(
+	"SIP/2.0 200 OK\r\n" +
+		"From: \"Bob\" <sip:bob@sip.provider.com>\r\n" +
+		"To: \"Alice\" <sip:alice@sip.provider.com>\r\n" +
+		"Call-Id: 306366781@172_16_254_66\r\n" +
+		"CSeq: 101 \r\n" +
+		"\t INVITE\r\n" +
+		"Contact: <sip:bob@172.16.254.66:5060>\r\n" +
+		" ;expires=1800\r\n" +
+		" ;q=0.5\r\n" +
+		"Content-Length:\r\n" +
+		" 4\r\n" +
+		"\r\n" +
+		"body and more",
+)
+
+// TestPacket whose folded Content-Length header is invalid on its second line
+// !This will trigger a parse-error
+var testPacketInvalidFoldedContentLength = []byte(
+	"INVITE sip:sip.provider.com SIP/2.0\r\n" +
+		"CSeq: 101 INVITE\r\n" +
+		"Content-Length:\r\n" +
+		" -129\r\n" +
+		"\r\n",
+)
+
+// Largest Content-Length value that is accepted; the body is shorter, so
+// the packet must come back truncated, also where int is 32 bits.
+var testPacketContentLengthMaxInt32 = []byte(
+	"INVITE sip:sip.provider.com SIP/2.0\r\n" +
+		"From: \"Bob\" <sip:bob@sip.provider.com>\r\n" +
+		"To: \"Alice\" <sip:alice@sip.provider.com>\r\n" +
+		"Call-Id: 306366781@172_16_254_66\r\n" +
+		"CSeq: 101 INVITE\r\n" +
+		"Content-Length: 2147483647\r\n" +
+		"\r\n" +
+		"body",
+)
+
+// HTAB instead of SP after the colon of the headers, at the end of the
+// values and between the CSeq number and method (RFC 3261 HCOLON and LWS)
+var testPacketSIPOnlyInviteTabAfterColon = []byte(
+	"INVITE sip:sip.provider.com SIP/2.0\r\n" +
+		"From:\t\"Bob\" <sip:bob@sip.provider.com>\r\n" +
+		"To:\t\"Alice\" <sip:alice@sip.provider.com>\t\r\n" +
+		"Call-Id:\t306366781@172_16_254_66\r\n" +
+		"CSeq:\t101\tINVITE\r\n" +
+		"Content-Length:\t3\t\r\n" +
+		"\r\n" +
+		"v=0\r\n",
+)
+
+// HTAB before the colon of the headers
+var testPacketSIPOnlyInviteTabBeforeColon = []byte(
+	"INVITE sip:sip.provider.com SIP/2.0\r\n" +
+		"From\t: \"Bob\" <sip:bob@sip.provider.com>\r\n" +
+		"To \t: \"Alice\" <sip:alice@sip.provider.com>\r\n" +
+		"Call-Id\t: 306366781@172_16_254_66\r\n" +
+		"CSeq\t: 101 INVITE\r\n" +
+		"Content-Length\t: 3\r\n" +
+		"\r\n" +
+		"v=0\r\n",
+)
+
+// Response with more than one SP between the CSeq number and method
+var testPacketSIPOnlyResponseCSeqSpaces = []byte(
+	"SIP/2.0 200 OK\r\n" +
+		"Call-Id: 306366781@172_16_254_66\r\n" +
+		"CSeq: 101  INVITE\r\n" +
+		"Content-Length: 0\r\n" +
+		"\r\n",
+)
+
+// The fifth packet and the under-sized packet with Content-Length given in
+// its compact form 'l'.
+var testOverSizedPacketSIPOnlyInviteWithPayloadCompactLength = bytes.Replace(testOverSizedPacketSIPOnlyInviteWithPayload, []byte("Content-Length: 100\r\n"), []byte("l: 100\r\n"), 1)
+var testUnderSizedPacketSIPOnlyInviteWithPayloadCompactLength = bytes.Replace(testUnderSizedPacketSIPOnlyInviteWithPayload, []byte("Content-Length: 100\r\n"), []byte("l: 100\r\n"), 1)
+
 func TestSIPDecode(t *testing.T) {
 	type args struct {
 		firstLayerDecoder gopacket.Decoder
@@ -306,6 +387,67 @@ func TestSIPDecode(t *testing.T) {
 		{"invalid Content-Length maxedout", args{LayerTypeSIP, testPacketInvalidContentLengthMaxedout},
 			`invalid Content-Length: strconv.ParseInt: parsing "94294967296": value out of range`,
 			false, false, SIPMethodInfo, 1, 0, map[string][]string{}, "", []byte{},
+		},
+		{"invalid folded Content-Length", args{LayerTypeSIP, testPacketInvalidFoldedContentLength},
+			"invalid Content-Length: -129 out of range",
+			false, false, SIPMethodInfo, 1, 0, map[string][]string{}, "", []byte{},
+		},
+		{"continuation line without header", args{LayerTypeSIP, []byte("SIP/2.0 200 OK\r\n foo\r\n bar\r\n\r\n")},
+			"SIP header continuation line with no preceding header",
+			false, false, SIPMethodInfo, 1, 0, map[string][]string{}, "", []byte{},
+		},
+		{"Content-Length max int32", args{LayerTypeSIP, testPacketContentLengthMaxInt32},
+			"", true, false, SIPMethodInvite, 101, 2147483647,
+			map[string][]string{"content-length": {`2147483647`}},
+			"sip:sip.provider.com", []byte("body"),
+		},
+		{"inviteTabAfterColon", args{LayerTypeSIP, testPacketSIPOnlyInviteTabAfterColon},
+			"", false, false, SIPMethodInvite, 101, 3,
+			map[string][]string{
+				"call-id":        {`306366781@172_16_254_66`},
+				"from":           {`"Bob" <sip:bob@sip.provider.com>`},
+				"to":             {`"Alice" <sip:alice@sip.provider.com>`},
+				"content-length": {`3`},
+			},
+			"sip:sip.provider.com",
+			[]byte("v=0"),
+		},
+		{"inviteTabBeforeColon", args{LayerTypeSIP, testPacketSIPOnlyInviteTabBeforeColon},
+			"", false, false, SIPMethodInvite, 101, 3,
+			map[string][]string{
+				"call-id":        {`306366781@172_16_254_66`},
+				"from":           {`"Bob" <sip:bob@sip.provider.com>`},
+				"to":             {`"Alice" <sip:alice@sip.provider.com>`},
+				"content-length": {`3`},
+			},
+			"sip:sip.provider.com",
+			[]byte("v=0"),
+		},
+		{"responseCSeqSpaces", args{LayerTypeSIP, testPacketSIPOnlyResponseCSeqSpaces},
+			"", false, true, SIPMethodInvite, 101, 0,
+			map[string][]string{
+				"call-id": {`306366781@172_16_254_66`},
+			},
+			"",
+			[]byte{},
+		},
+		{"overSizedInviteWithPayloadCompactLength", args{LayerTypeSIP, testOverSizedPacketSIPOnlyInviteWithPayloadCompactLength},
+			"", false, false, SIPMethodInvite, 1, 100,
+			map[string][]string{
+				"call-id": {`306366781@172_16_254_66`},
+				"l":       {`100`},
+			},
+			"sip:sip.provider.com",
+			[]byte("v=0\r\no=bob 4096 1976 IN IP4 172.16.254.66\r\ns=Talk\r\nc=IN 172.16.254.66\r\nt=0 0\r\nm=audio 6000 RTP/AVP 0"),
+		},
+		{"underSizedInviteWithPayloadCompactLength", args{LayerTypeSIP, testUnderSizedPacketSIPOnlyInviteWithPayloadCompactLength},
+			"", true, false, SIPMethodInvite, 1, 100,
+			map[string][]string{
+				"call-id": {`306366781@172_16_254_66`},
+				"l":       {`100`},
+			},
+			"sip:sip.provider.com",
+			[]byte("v=0\r\no=bob 4096 1976 IN IP4 172.16.254.66\r\ns=Talk\r\nc=IN 172.16.254.66\r\nt=0 0\r\nm=audio 6000"),
 		},
 		{"single empty line", args{LayerTypeSIP, []byte("\r\n")},
 			`invalid first SIP line, empty`,
@@ -412,6 +554,17 @@ func TestSIPDecode(t *testing.T) {
 			"",
 			[]byte{},
 		},
+		{"responseFoldedHeaders", args{LayerTypeSIP, testPacketSIPOnlyResponseFoldedHeaders},
+			"", false, true, SIPMethodInvite, 101, 4,
+			map[string][]string{
+				"call-id":        {`306366781@172_16_254_66`},
+				"cseq":           {`101 INVITE`},
+				"contact":        {`<sip:bob@172.16.254.66:5060> ;expires=1800 ;q=0.5`},
+				"content-length": {`4`},
+			},
+			"",
+			[]byte("body"),
+		},
 		{"compactInvite", args{LinkTypeEthernet, testPacketSIPCompactInvite},
 			"", false, false, SIPMethodInvite, 1, 0,
 			map[string][]string{
@@ -451,6 +604,28 @@ func TestSIPDecode(t *testing.T) {
 		})
 	}
 
+}
+
+// TestSIPFoldedHeaderCost decodes a message made of continuation lines.
+// Each one used to copy the whole header value collected so far, which made
+// the decode quadratic in the message size.
+func TestSIPFoldedHeaderCost(t *testing.T) {
+	const num = 16384
+	msg := []byte("OPTIONS sip:b@example.com SIP/2.0\r\nSubject: ")
+	msg = append(msg, bytes.Repeat([]byte("a"), num)...)
+	msg = append(msg, bytes.Repeat([]byte("\r\n b"), num)...)
+	msg = append(msg, "\r\n\r\n"...)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := NewSIP().DecodeFromBytes(msg, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 64*uint64(len(msg)) {
+		t.Fatalf("decoding %d bytes allocated %d bytes", len(msg), grew)
+	}
 }
 
 func TestSIPGetFirstHeader(t *testing.T) {
@@ -651,4 +826,61 @@ func fail(t *testing.T, failureMessage string, msgAndArgs ...interface{}) bool {
 	}
 	t.Errorf("%s %s", failureMessage, msg)
 	return false
+}
+
+// TestSIPLowerCaseVersion accepts a status line whose SIP-Version is not
+// upper case, which RFC 3261 7.1 makes case-insensitive.
+func TestSIPLowerCaseVersion(t *testing.T) {
+	for _, line := range []string{"sip/2.0 200 OK", "Sip/2.0 180 Ringing"} {
+		s := &SIP{}
+		err := s.DecodeFromBytes([]byte(line+"\r\nCSeq: 1 INVITE\r\n\r\n"), gopacket.NilDecodeFeedback)
+		if err != nil {
+			t.Errorf("%q: %v", line, err)
+			continue
+		}
+		if !s.IsResponse || s.Version != SIPVersion2 {
+			t.Errorf("%q: IsResponse=%v Version=%v", line, s.IsResponse, s.Version)
+		}
+	}
+}
+
+// TestSIPGetHeaderMixedForms checks that the long and the compact form of a
+// header name are handled as the same header when a message uses both.
+func TestSIPGetHeaderMixedForms(t *testing.T) {
+	data := []byte("REGISTER sip:example.com SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP proxy.example.com\r\n" +
+		"v: SIP/2.0/UDP 192.0.2.1\r\n" +
+		"Via: SIP/2.0/UDP 192.0.2.2\r\n" +
+		"f: <sip:first@example.com>\r\n" +
+		"From: <sip:second@example.com>\r\n" +
+		"Contact: <sip:alice@192.0.2.1>\r\n" +
+		"m: <sip:alice@203.0.113.66>;\r\n" +
+		" expires=60\r\n" +
+		": nameless\r\n" +
+		"CSeq: 1 REGISTER\r\n" +
+		"Content-Length: 4\r\n" +
+		"\r\n" +
+		"bodytrailer")
+
+	// The order must be the one of the last decoded message
+	previous := []byte("REGISTER sip:example.com SIP/2.0\r\nv: a\r\nFrom: b\r\nm: c\r\n\r\n")
+
+	s := NewSIP()
+	for _, d := range [][]byte{previous, data} {
+		s.Headers = make(map[string][]string)
+		if err := s.DecodeFromBytes(d, gopacket.NilDecodeFeedback); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	assertEqual(t, []string{"SIP/2.0/UDP proxy.example.com", "SIP/2.0/UDP 192.0.2.1", "SIP/2.0/UDP 192.0.2.2"}, s.GetHeader("Via"))
+	assertEqual(t, []string{"<sip:alice@192.0.2.1>", "<sip:alice@203.0.113.66>; expires=60"}, s.GetHeader("Contact"))
+	assertEqual(t, "<sip:first@example.com>", s.GetFrom())
+	assertEqual(t, "", s.GetUserAgent())
+	assertEqual(t, []string{}, s.GetHeader("Subject"))
+	assertEqual(t, []byte("body"), s.Payload())
+
+	// Headers set by hand have no order, but none of them may be left out
+	s = &SIP{Headers: map[string][]string{"contact": {"joe"}, "m": {"frank"}}}
+	assertEqual(t, []string{"joe", "frank"}, s.GetHeader("Contact"))
 }
