@@ -835,7 +835,7 @@ func timeRADIUStoString(b RADIUSAttributeValue) string {
 		return fmt.Sprintf("invalid length (%d) in value: %#02x", len(b), b)
 	}
 	sec := binary.BigEndian.Uint32(b)
-	return time.Unix(int64(sec), 0).String()
+	return time.Unix(int64(sec), 0).UTC().String()
 }
 
 func chapRADIUStoString(b RADIUSAttributeValue) string {

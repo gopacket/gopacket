@@ -533,7 +533,7 @@ func TestRADIUSAttributesToStringEventTime(t *testing.T) {
 	want := map[string]string{
 		"User-Name":        "testuser",
 		"Acct-Session-Id":  "1234567890",
-		"Event-Timestamp":  "2025-02-19 09:32:25 +0100 CET",
+		"Event-Timestamp":  "2025-02-19 08:32:25 +0000 UTC",
 		"Acct-Status-Type": "1",
 	}
 
