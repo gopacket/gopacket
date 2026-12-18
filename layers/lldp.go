@@ -825,11 +825,12 @@ func decodeLinkLayerDiscovery(data []byte, p gopacket.PacketBuilder) error {
 		}
 		vData = vData[2+val.Length:]
 	}
-	if len(vals) < 4 {
+	// End is optional. Preserve the existing minimum for packets that include it.
+	if len(vals) < 3 || (len(vals) == 3 && vals[2].Type == LLDPTLVEnd) {
 		return errors.New("Missing mandatory LinkLayerDiscovery TLV")
 	}
 	c := &LinkLayerDiscovery{}
-	gotEnd := false
+	gotEnd, gotTTL := false, false
 	for _, v := range vals {
 		switch v.Type {
 		case LLDPTLVEnd:
@@ -851,11 +852,12 @@ func decodeLinkLayerDiscovery(data []byte, p gopacket.PacketBuilder) error {
 				return errors.New("Malformed LinkLayerDiscovery TTL TLV")
 			}
 			c.TTL = binary.BigEndian.Uint16(v.Value[0:2])
+			gotTTL = true
 		default:
 			c.Values = append(c.Values, v)
 		}
 	}
-	if c.ChassisID.Subtype == 0 || c.PortID.Subtype == 0 || !gotEnd {
+	if c.ChassisID.Subtype == 0 || c.PortID.Subtype == 0 || (!gotEnd && !gotTTL) {
 		return errors.New("Missing mandatory LinkLayerDiscovery TLV")
 	}
 	c.Contents = data
