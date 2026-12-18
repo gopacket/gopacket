@@ -31,7 +31,12 @@ func TestPCAPGoNgWrite(t *testing.T) {
 	}
 	func() {
 		defer f.Close()
-		w, err := pcapgo.NewNgWriter(f, layers.LinkTypeEthernet)
+		// Apple's libpcap 1.10.1 rejects every packet of an interface whose
+		// snaplen is 0 (unlimited), the NgWriter default. Set one explicitly.
+		intf := pcapgo.DefaultNgInterface
+		intf.LinkType = layers.LinkTypeEthernet
+		intf.SnapLength = 65535
+		w, err := pcapgo.NewNgWriterInterface(f, intf, pcapgo.DefaultNgWriterOptions)
 		if err != nil {
 			t.Fatal(err)
 		}
