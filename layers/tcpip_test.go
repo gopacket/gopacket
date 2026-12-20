@@ -7,7 +7,13 @@
 package layers
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
 	"net"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/gopacket/gopacket"
@@ -56,161 +62,101 @@ func createUDPChecksumTestLayer() (udp *UDP) {
 }
 
 func TestIPv4UDPChecksum(t *testing.T) {
-	var serialize = make([]gopacket.SerializableLayer, 0, 2)
-	var u *UDP
-	var err error
-
 	ip4 := createIPv4ChecksumTestLayer()
 	ip4.Protocol = IPProtocolUDP
-	serialize = append(serialize, ip4)
 
 	udp := createUDPChecksumTestLayer()
-	udp.SetNetworkLayerForChecksum(ip4)
-	serialize = append(serialize, udp)
-
-	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
-	err = gopacket.SerializeLayers(buf, opts, serialize...)
-	if err != nil {
+	if err := udp.SetNetworkLayerForChecksum(ip4); err != nil {
 		t.Fatal(err)
 	}
 
-	p := gopacket.NewPacket(buf.Bytes(), LinkTypeRaw, gopacket.Default)
+	raw := serializeChecksumPacket(t, ip4, udp)
+	p := gopacket.NewPacket(raw, LinkTypeRaw, gopacket.Default)
 	if p.ErrorLayer() != nil {
 		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
 	}
 	checkLayers(p, []gopacket.LayerType{LayerTypeIPv4, LayerTypeUDP}, t)
 
-	if l, ok := p.Layer(LayerTypeUDP).(*UDP); !ok {
+	u, ok := p.Layer(LayerTypeUDP).(*UDP)
+	if !ok {
 		t.Fatal("No UDP layer type found in packet")
-	} else {
-		u = l
 	}
-	got := u.Checksum
-	want := ipv4UDPChecksum
-	if got != want {
-		t.Errorf("Bad checksum:\ngot:\n%#v\n\nwant:\n%#v\n\n", got, want)
+	if u.Checksum != ipv4UDPChecksum {
+		t.Errorf("Bad checksum:\ngot:\n%#v\n\nwant:\n%#v\n\n", u.Checksum, ipv4UDPChecksum)
 	}
 }
 
 func TestIPv6UDPChecksumWithIPv6DstOpts(t *testing.T) {
-	var serialize = make([]gopacket.SerializableLayer, 0, 3)
-	var u *UDP
-	var err error
-
 	ip6 := createIPv6ChecksumTestLayer()
 	ip6.NextHeader = IPProtocolIPv6Destination
-	serialize = append(serialize, ip6)
 
 	dst := createIPv6DestinationChecksumTestLayer()
 	dst.NextHeader = IPProtocolUDP
-	serialize = append(serialize, dst)
 
 	udp := createUDPChecksumTestLayer()
-	udp.SetNetworkLayerForChecksum(ip6)
-	serialize = append(serialize, udp)
-
-	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
-	err = gopacket.SerializeLayers(buf, opts, serialize...)
-	if err != nil {
+	if err := udp.SetNetworkLayerForChecksum(ip6); err != nil {
 		t.Fatal(err)
 	}
 
-	p := gopacket.NewPacket(buf.Bytes(), LinkTypeRaw, gopacket.Default)
+	raw := serializeChecksumPacket(t, ip6, dst, udp)
+	p := gopacket.NewPacket(raw, LinkTypeRaw, gopacket.Default)
 	if p.ErrorLayer() != nil {
 		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
 	}
 	checkLayers(p, []gopacket.LayerType{LayerTypeIPv6, LayerTypeIPv6Destination, LayerTypeUDP}, t)
 
-	if l, ok := p.Layer(LayerTypeUDP).(*UDP); !ok {
+	u, ok := p.Layer(LayerTypeUDP).(*UDP)
+	if !ok {
 		t.Fatal("No UDP layer type found in packet")
-	} else {
-		u = l
 	}
-	got := u.Checksum
-	want := ipv6UDPChecksumWithIPv6DstOpts
-	if got != want {
-		t.Errorf("Bad checksum:\ngot:\n%#v\n\nwant:\n%#v\n\n", got, want)
+	if u.Checksum != ipv6UDPChecksumWithIPv6DstOpts {
+		t.Errorf("Bad checksum:\ngot:\n%#v\n\nwant:\n%#v\n\n", u.Checksum, ipv6UDPChecksumWithIPv6DstOpts)
 	}
 }
 
 func TestIPv6JumbogramUDPChecksum(t *testing.T) {
-	var serialize = make([]gopacket.SerializableLayer, 0, 4)
-	var u *UDP
-	var err error
-
-	ip6 := &IPv6{}
-	ip6.Version = 6
+	ip6 := createIPv6ChecksumTestLayer()
 	ip6.NextHeader = IPProtocolUDP
-	ip6.HopLimit = 64
-	ip6.SrcIP = net.ParseIP("2001:db8::1")
-	ip6.DstIP = net.ParseIP("2001:db8::2")
-	serialize = append(serialize, ip6)
 
-	udp := &UDP{}
-	udp.SrcPort = UDPPort(12345)
-	udp.DstPort = UDPPort(9999)
-	udp.SetNetworkLayerForChecksum(ip6)
-	serialize = append(serialize, udp)
-
-	payload := make([]byte, ipv6MaxPayloadLength+1)
-	for i := range payload {
-		payload[i] = 0xfe
-	}
-	serialize = append(serialize, gopacket.Payload(payload))
-
-	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
-	err = gopacket.SerializeLayers(buf, opts, serialize...)
-	if err != nil {
+	udp := createUDPChecksumTestLayer()
+	if err := udp.SetNetworkLayerForChecksum(ip6); err != nil {
 		t.Fatal(err)
 	}
 
-	p := gopacket.NewPacket(buf.Bytes(), LinkTypeRaw, gopacket.Default)
+	payload := bytes.Repeat([]byte{0xfe}, ipv6MaxPayloadLength+1)
+	raw := serializeChecksumPacket(t, ip6, udp, gopacket.Payload(payload))
+	p := gopacket.NewPacket(raw, LinkTypeRaw, gopacket.Default)
 	if p.ErrorLayer() != nil {
 		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
 	}
 	checkLayers(p, []gopacket.LayerType{LayerTypeIPv6, LayerTypeIPv6HopByHop, LayerTypeUDP, gopacket.LayerTypePayload}, t)
 
-	if l, ok := p.Layer(LayerTypeUDP).(*UDP); !ok {
+	u, ok := p.Layer(LayerTypeUDP).(*UDP)
+	if !ok {
 		t.Fatal("No UDP layer type found in packet")
-	} else {
-		u = l
 	}
-	got := u.Checksum
-	want := ipv6UDPChecksumJumbogram
-	if got != want {
-		t.Errorf("Bad checksum:\ngot:\n%#v\n\nwant:\n%#v\n\n", got, want)
+	if u.Checksum != ipv6UDPChecksumJumbogram {
+		t.Errorf("Bad checksum:\ngot:\n%#v\n\nwant:\n%#v\n\n", u.Checksum, ipv6UDPChecksumJumbogram)
 	}
 }
 
 // TestIPv6LargeJumbogramUDPChecksum serializes a UDP jumbogram of more than
 // 128 KiB, where the checksum sum overflows 32 bits.
 func TestIPv6LargeJumbogramUDPChecksum(t *testing.T) {
-	ip6 := &IPv6{Version: 6, NextHeader: IPProtocolUDP, HopLimit: 64,
-		SrcIP: net.ParseIP("2001:db8::1"), DstIP: net.ParseIP("2001:db8::2")}
+	ip6 := createIPv6ChecksumTestLayer()
+	ip6.NextHeader = IPProtocolUDP
 	udp := &UDP{SrcPort: 40000, DstPort: 40001}
-	udp.SetNetworkLayerForChecksum(ip6)
-	payload := make([]byte, 131200)
-	for i := range payload {
-		payload[i] = 0xff
-	}
-
-	buf := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
-	if err := gopacket.SerializeLayers(buf, opts, ip6, udp, gopacket.Payload(payload)); err != nil {
+	if err := udp.SetNetworkLayerForChecksum(ip6); err != nil {
 		t.Fatal(err)
 	}
+	payload := bytes.Repeat([]byte{0xff}, 131200)
+
+	raw := serializeChecksumPacket(t, ip6, udp, gopacket.Payload(payload))
 	if udp.Checksum != 0x6b6d {
 		t.Errorf("checksum %#x, want 0x6b6d", udp.Checksum)
 	}
 
-	p := gopacket.NewPacket(buf.Bytes(), LayerTypeIPv6, gopacket.Default)
-	if p.ErrorLayer() != nil {
-		t.Fatal(p.ErrorLayer().Error())
-	}
-	p.Layer(LayerTypeUDP).(*UDP).SetNetworkLayerForChecksum(p.NetworkLayer())
+	p, _ := decodeLayerWithChecksum(t, raw, LayerTypeIPv6, LayerTypeUDP)
 	if err, mismatches := p.VerifyChecksums(); err != nil || len(mismatches) != 0 {
 		t.Errorf("verify: err %v, mismatches %v", err, mismatches)
 	}
@@ -283,19 +229,12 @@ func TestChecksumSourceRoute(t *testing.T) {
 		0x83, 0x07, 0x04, 0xc0, 0x00, 0x02, 0x0b, 0x00,
 		0x9c, 0x40, 0x9c, 0x41, 0x00, 0x0b, 0x5f, 0xd1, 0x74, 0x77, 0x6f,
 	}
-	p := gopacket.NewPacket(ip4Data, LayerTypeIPv4, gopacket.Default)
-	if p.ErrorLayer() != nil {
-		t.Fatal(p.ErrorLayer().Error())
-	}
-	udp := p.Layer(LayerTypeUDP).(*UDP)
-	udp.SetNetworkLayerForChecksum(p.NetworkLayer())
+	_, udp := decodeLayerWithChecksum(t, ip4Data, LayerTypeIPv4, LayerTypeUDP)
 	if err, res := udp.VerifyChecksum(); err != nil || !res.Valid {
 		t.Errorf("IPv4 LSRR: err %v, result %+v, want valid", err, res)
 	}
 	ip4Data[35] = 0xd2 // checksum over the waypoint
-	p = gopacket.NewPacket(ip4Data, LayerTypeIPv4, gopacket.Default)
-	udp = p.Layer(LayerTypeUDP).(*UDP)
-	udp.SetNetworkLayerForChecksum(p.NetworkLayer())
+	_, udp = decodeLayerWithChecksum(t, ip4Data, LayerTypeIPv4, LayerTypeUDP)
 	if err, res := udp.VerifyChecksum(); err != nil || res.Valid {
 		t.Errorf("IPv4 LSRR: err %v, result %+v, want invalid", err, res)
 	}
@@ -336,5 +275,484 @@ func TestChecksumSourceRoute(t *testing.T) {
 		if err, res := i.VerifyChecksum(); err != nil || res.Valid {
 			t.Errorf("%s, segments left 0: err %v, result %+v, want invalid", c.name, err, res)
 		}
+	}
+}
+
+func makeTestPayload(size int) []byte {
+	payload := make([]byte, size)
+	for i := range payload {
+		payload[i] = byte(i*31 + 7)
+	}
+	return payload
+}
+
+func serializeChecksumPacket(tb testing.TB, ls ...gopacket.SerializableLayer) []byte {
+	tb.Helper()
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
+	if err := gopacket.SerializeLayers(buf, opts, ls...); err != nil {
+		tb.Fatal(err)
+	}
+	return append([]byte(nil), buf.Bytes()...)
+}
+
+func decodeLayerWithChecksum(
+	tb testing.TB,
+	raw []byte,
+	first gopacket.LayerType,
+	target gopacket.LayerType,
+) (gopacket.Packet, gopacket.LayerWithChecksum) {
+	tb.Helper()
+	p := gopacket.NewPacket(raw, first, gopacket.NoCopy)
+	if p.ErrorLayer() != nil {
+		tb.Fatal(p.ErrorLayer().Error())
+	}
+	l := p.Layer(target)
+	if l == nil {
+		tb.Fatalf("layer %v not found", target)
+	}
+	if setter, ok := l.(interface {
+		SetNetworkLayerForChecksum(gopacket.NetworkLayer) error
+	}); ok {
+		if err := setter.SetNetworkLayerForChecksum(p.NetworkLayer()); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	lwc, ok := l.(gopacket.LayerWithChecksum)
+	if !ok {
+		tb.Fatalf("layer %v (%T) does not implement LayerWithChecksum", target, l)
+	}
+	return p, lwc
+}
+
+func decodeLayerAs[T gopacket.LayerWithChecksum](
+	tb testing.TB,
+	raw []byte,
+	first gopacket.LayerType,
+	target gopacket.LayerType,
+) (gopacket.Packet, T) {
+	tb.Helper()
+	p, l := decodeLayerWithChecksum(tb, raw, first, target)
+	typed, ok := l.(T)
+	if !ok {
+		tb.Fatalf("layer %v has type %T, want %T", target, l, typed)
+	}
+	return p, typed
+}
+
+type checksumTestLayers struct {
+	rawTCP4 []byte
+	ip4     *IPv4
+	tcp4    *TCP
+	tcp6    *TCP
+	udp4    *UDP
+	udp6    *UDP
+	icmp4   *ICMPv4
+	icmp6   *ICMPv6
+	gre     *GRE
+	greOdd  *GRE
+}
+
+// makeChecksumTestLayers builds decoded checksum-verifiable layers with valid
+// checksums and a payload of payloadSize bytes. When clip is true, each layer's
+// Contents slice is clipped to its length so appending Payload would force an
+// allocation.
+func makeChecksumTestLayers(tb testing.TB, payloadSize int, clip bool) checksumTestLayers {
+	tb.Helper()
+	payload := gopacket.Payload(makeTestPayload(payloadSize))
+
+	ip4TCP := createIPv4ChecksumTestLayer()
+	ip4TCP.Protocol = IPProtocolTCP
+	tcp4Ser := &TCP{SrcPort: 443, DstPort: 54321, Seq: 1, ACK: true, Window: 65535}
+	if err := tcp4Ser.SetNetworkLayerForChecksum(ip4TCP); err != nil {
+		tb.Fatal(err)
+	}
+	rawTCP4 := serializeChecksumPacket(tb, ip4TCP, tcp4Ser, payload)
+	pTCP4, tcp4 := decodeLayerAs[*TCP](tb, rawTCP4, LayerTypeIPv4, LayerTypeTCP)
+	ip4, ok := pTCP4.NetworkLayer().(*IPv4)
+	if !ok {
+		tb.Fatalf("network layer has type %T, want *IPv4", pTCP4.NetworkLayer())
+	}
+
+	ip6TCP := createIPv6ChecksumTestLayer()
+	ip6TCP.NextHeader = IPProtocolTCP
+	tcp6Ser := &TCP{SrcPort: 443, DstPort: 54321, Seq: 1, ACK: true, Window: 65535}
+	if err := tcp6Ser.SetNetworkLayerForChecksum(ip6TCP); err != nil {
+		tb.Fatal(err)
+	}
+	rawTCP6 := serializeChecksumPacket(tb, ip6TCP, tcp6Ser, payload)
+	_, tcp6 := decodeLayerAs[*TCP](tb, rawTCP6, LayerTypeIPv6, LayerTypeTCP)
+
+	ip4UDP := createIPv4ChecksumTestLayer()
+	ip4UDP.Protocol = IPProtocolUDP
+	udp4Ser := createUDPChecksumTestLayer()
+	if err := udp4Ser.SetNetworkLayerForChecksum(ip4UDP); err != nil {
+		tb.Fatal(err)
+	}
+	rawUDP4 := serializeChecksumPacket(tb, ip4UDP, udp4Ser, payload)
+	_, udp4 := decodeLayerAs[*UDP](tb, rawUDP4, LayerTypeIPv4, LayerTypeUDP)
+
+	ip6UDP := createIPv6ChecksumTestLayer()
+	ip6UDP.NextHeader = IPProtocolUDP
+	udp6Ser := createUDPChecksumTestLayer()
+	if err := udp6Ser.SetNetworkLayerForChecksum(ip6UDP); err != nil {
+		tb.Fatal(err)
+	}
+	rawUDP6 := serializeChecksumPacket(tb, ip6UDP, udp6Ser, payload)
+	_, udp6 := decodeLayerAs[*UDP](tb, rawUDP6, LayerTypeIPv6, LayerTypeUDP)
+
+	ip6ICMP := createIPv6ChecksumTestLayer()
+	ip6ICMP.NextHeader = IPProtocolICMPv6
+	icmp6Ser := &ICMPv6{TypeCode: CreateICMPv6TypeCode(ICMPv6TypeEchoRequest, 0)}
+	if err := icmp6Ser.SetNetworkLayerForChecksum(ip6ICMP); err != nil {
+		tb.Fatal(err)
+	}
+	rawICMP6 := serializeChecksumPacket(tb, ip6ICMP, icmp6Ser, payload)
+	_, icmp6 := decodeLayerAs[*ICMPv6](tb, rawICMP6, LayerTypeIPv6, LayerTypeICMPv6)
+
+	var icmp4 ICMPv4
+	rawICMP4 := serializeChecksumPacket(
+		tb,
+		&ICMPv4{TypeCode: CreateICMPv4TypeCode(ICMPv4TypeEchoRequest, 0), Id: 1, Seq: 2},
+		payload,
+	)
+	if err := icmp4.DecodeFromBytes(rawICMP4, gopacket.NilDecodeFeedback); err != nil {
+		tb.Fatal(err)
+	}
+
+	var gre GRE
+	rawGRE := serializeChecksumPacket(tb, &GRE{ChecksumPresent: true, Protocol: EthernetTypeIPv4}, payload)
+	if err := gre.DecodeFromBytes(rawGRE, gopacket.NilDecodeFeedback); err != nil {
+		tb.Fatal(err)
+	}
+
+	var greOdd GRE
+	rawGREOdd := serializeChecksumPacket(tb, &GRE{
+		ChecksumPresent: true,
+		RoutingPresent:  true,
+		Protocol:        EthernetTypeIPv4,
+		GRERouting:      &GRERouting{AddressFamily: 0x0800, SRELength: 3, RoutingInformation: []byte{1, 2, 3}},
+	}, payload)
+	if err := greOdd.DecodeFromBytes(rawGREOdd, gopacket.NilDecodeFeedback); err != nil {
+		tb.Fatal(err)
+	}
+
+	if clip {
+		tcp4.Contents = slices.Clip(tcp4.Contents)
+		tcp6.Contents = slices.Clip(tcp6.Contents)
+		udp4.Contents = slices.Clip(udp4.Contents)
+		udp6.Contents = slices.Clip(udp6.Contents)
+		icmp4.Contents = slices.Clip(icmp4.Contents)
+		icmp6.Contents = slices.Clip(icmp6.Contents)
+		gre.Contents = slices.Clip(gre.Contents)
+		greOdd.Contents = slices.Clip(greOdd.Contents)
+	}
+
+	return checksumTestLayers{
+		rawTCP4: rawTCP4,
+		ip4:     ip4,
+		tcp4:    tcp4,
+		tcp6:    tcp6,
+		udp4:    udp4,
+		udp6:    udp6,
+		icmp4:   &icmp4,
+		icmp6:   icmp6,
+		gre:     &gre,
+		greOdd:  &greOdd,
+	}
+}
+
+// TestVerifyChecksumNoMutationAndConcurrent verifies that checksum verification
+// does not mutate IPv4.SrcIP/DstIP or overwrite the backing buffer past
+// Contents, and is safe to call concurrently on shared NoCopy packets.
+func TestVerifyChecksumNoMutationAndConcurrent(t *testing.T) {
+	ls := makeChecksumTestLayers(t, 1460, false)
+
+	// 16-byte v4-mapped net.ParseIP slices must stay 16 bytes after VerifyChecksum.
+	ip4Mapped := createIPv4ChecksumTestLayer()
+	ip4Mapped.Protocol = IPProtocolTCP
+	var tcpOnly TCP
+	if err := tcpOnly.DecodeFromBytes(ls.rawTCP4[20:], gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if err := tcpOnly.SetNetworkLayerForChecksum(ip4Mapped); err != nil {
+		t.Fatal(err)
+	}
+	if err, res := tcpOnly.VerifyChecksum(); err != nil || !res.Valid {
+		t.Fatalf("VerifyChecksum(16-byte IPv4): err=%v res=%+v", err, res)
+	}
+	if len(ip4Mapped.SrcIP) != net.IPv6len || len(ip4Mapped.DstIP) != net.IPv6len {
+		t.Fatalf("VerifyChecksum mutated IPv4 address lengths to %d/%d", len(ip4Mapped.SrcIP), len(ip4Mapped.DstIP))
+	}
+
+	// Replacing Payload must not overwrite the backing slice past Contents.
+	buf := append([]byte(nil), ls.rawTCP4[20:]...)
+	origAfterHdr := append([]byte(nil), buf[20:]...)
+	var tcpSep TCP
+	if err := tcpSep.DecodeFromBytes(buf, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if err := tcpSep.SetNetworkLayerForChecksum(ip4Mapped); err != nil {
+		t.Fatal(err)
+	}
+	tcpSep.Payload = bytes.Repeat([]byte{0xAA}, len(tcpSep.Payload))
+	if err, res := tcpSep.VerifyChecksum(); err != nil || res.Valid {
+		t.Fatalf("VerifyChecksum(replaced payload): err=%v res=%+v, want invalid", err, res)
+	}
+	if !bytes.Equal(buf[20:], origAfterHdr) {
+		t.Fatal("VerifyChecksum overwrote backing buffer past Contents")
+	}
+
+	verifiers := []gopacket.LayerWithChecksum{
+		ls.tcp4,
+		&tcpOnly,
+		ls.tcp6,
+		ls.udp4,
+		ls.udp6,
+		ls.icmp6,
+		ls.icmp4,
+		ls.gre,
+	}
+
+	var wg sync.WaitGroup
+	for id := range 8 {
+		wg.Go(func() {
+			for range 200 {
+				for _, l := range verifiers {
+					if err, res := l.VerifyChecksum(); err != nil || !res.Valid {
+						t.Errorf("%T.VerifyChecksum: err=%v res=%+v", l, err, res)
+						return
+					}
+				}
+				if c, err := ls.tcp4.ComputeChecksum(); err != nil || c != 0 {
+					t.Errorf("TCP.ComputeChecksum: c=%#x err=%v", c, err)
+					return
+				}
+				// Concurrent reads of IPv4 fields and payload bytes catch any in-place writes under -race.
+				_ = ls.ip4.SrcIP[0] ^ ls.ip4.DstIP[0] ^
+					ip4Mapped.SrcIP[0] ^ ip4Mapped.DstIP[0] ^
+					ls.tcp4.Payload[id%len(ls.tcp4.Payload)]
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// TestComputeChecksum2AndOddGRE checks two-slice summing against concatenated
+// bytes for odd/even/empty splits, >128 KiB payloads, and GRE headers with an
+// odd-length SRE.
+func TestComputeChecksum2AndOddGRE(t *testing.T) {
+	t.Parallel()
+	splits := [][2]int{
+		{0, 0}, {0, 1}, {0, 33},
+		{1, 0}, {1, 1}, {1, 2}, {1, 33},
+		{2, 0}, {2, 1}, {3, 2}, {20, 1460}, {21, 1461},
+		{13, 131200},
+	}
+	for _, s := range splits {
+		a := makeTestPayload(s[0])
+		b := makeTestPayload(s[1])
+		combined := append(append([]byte(nil), a...), b...)
+		for _, init := range []uint32{0, 0x1234, 0xffff, math.MaxUint32 - 1} {
+			got := gopacket.FoldChecksum(computeChecksum2(a, b, init))
+			want := gopacket.FoldChecksum(gopacket.ComputeChecksum(combined, init))
+			if got != want {
+				t.Fatalf("lens=(%d,%d) init=%#x: got %#x, want %#x", s[0], s[1], init, got, want)
+			}
+		}
+	}
+
+	// All-0xff buffers >128 KiB exceed math.MaxUint32 (65537*0xffff == MaxUint32),
+	// exercising the 32-bit overflow folding path across both even and odd splits.
+	for _, s := range [][2]int{{13, 131200}, {131200, 13}, {131201, 13}} {
+		a := bytes.Repeat([]byte{0xff}, s[0])
+		b := bytes.Repeat([]byte{0xff}, s[1])
+		a[0], b[len(b)-1] = 0x12, 0x34
+		combined := append(append([]byte(nil), a...), b...)
+		sum := computeChecksum2(a, b, 0)
+		if sum < 0xffff {
+			t.Fatalf("overflow lens=(%d,%d): sum %#x < 0xffff", s[0], s[1], sum)
+		}
+		got := gopacket.FoldChecksum(sum)
+		want := gopacket.FoldChecksum(gopacket.ComputeChecksum(combined, 0))
+		if got != want {
+			t.Fatalf("overflow lens=(%d,%d): got %#x, want %#x", s[0], s[1], got, want)
+		}
+	}
+
+	gre := &GRE{
+		ChecksumPresent: true,
+		RoutingPresent:  true,
+		Protocol:        EthernetTypeIPv4,
+		GRERouting: &GRERouting{
+			AddressFamily:      0x0800,
+			SRELength:          3, // odd SRE length -> odd len(Contents)
+			RoutingInformation: []byte{0x11, 0x22, 0x33},
+		},
+	}
+	raw := serializeChecksumPacket(t, gre, gopacket.Payload([]byte("hello odd gre payload")))
+	var decoded GRE
+	if err := decoded.DecodeFromBytes(raw, gopacket.NilDecodeFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Contents)%2 != 1 {
+		t.Fatalf("expected odd GRE Contents length, got %d", len(decoded.Contents))
+	}
+	decoded.Contents = slices.Clip(decoded.Contents)
+	if err, res := decoded.VerifyChecksum(); err != nil || !res.Valid {
+		t.Fatalf("valid odd-header GRE: err=%v res=%+v", err, res)
+	}
+	decoded.Payload = append([]byte(nil), decoded.Payload...)
+	decoded.Payload[0] ^= 0xff
+	if err, res := decoded.VerifyChecksum(); err != nil || res.Valid {
+		t.Fatalf("corrupted odd-header GRE unexpectedly valid: err=%v res=%+v", err, res)
+	}
+}
+
+func FuzzComputeChecksum2(f *testing.F) {
+	f.Add([]byte{}, []byte{}, uint32(0))
+	f.Add([]byte{0x12}, []byte{0x34}, uint32(0))
+	f.Add([]byte{0x12, 0x34, 0x56}, []byte{0x78, 0x9a}, uint32(0xffff))
+	f.Add([]byte{0xff}, []byte{0xff, 0xff}, uint32(math.MaxUint32-1))
+
+	f.Fuzz(func(t *testing.T, a, b []byte, init uint32) {
+		combined := make([]byte, 0, len(a)+len(b))
+		combined = append(combined, a...)
+		combined = append(combined, b...)
+
+		got := gopacket.FoldChecksum(computeChecksum2(a, b, init))
+		want := gopacket.FoldChecksum(gopacket.ComputeChecksum(combined, init))
+		if got != want {
+			t.Fatalf("lens=(%d,%d) init=%#x: got %#x, want %#x", len(a), len(b), init, got, want)
+		}
+	})
+}
+
+// TestComputeChecksumMissingNetworkLayer verifies that checksum computation
+// and verification return errNoNetworkLayerForChecksum without panicking when
+// no network layer or a typed nil *IPv4/*IPv6 is set.
+func TestComputeChecksumMissingNetworkLayer(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		set  func(t *testing.T, fn func(gopacket.NetworkLayer) error)
+	}{
+		{name: "unset", set: nil},
+		{name: "nil ipv4", set: func(t *testing.T, fn func(gopacket.NetworkLayer) error) {
+			if err := fn((*IPv4)(nil)); err != nil {
+				t.Fatalf("SetNetworkLayerForChecksum((*IPv4)(nil)): %v", err)
+			}
+		}},
+		{name: "nil ipv6", set: func(t *testing.T, fn func(gopacket.NetworkLayer) error) {
+			if err := fn((*IPv6)(nil)); err != nil {
+				t.Fatalf("SetNetworkLayerForChecksum((*IPv6)(nil)): %v", err)
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tcp := &TCP{BaseLayer: BaseLayer{Contents: make([]byte, 20)}}
+			udp := &UDP{BaseLayer: BaseLayer{Contents: make([]byte, 8)}}
+			icmp6 := &ICMPv6{BaseLayer: BaseLayer{Contents: make([]byte, 8)}}
+			if tc.set != nil {
+				tc.set(t, tcp.SetNetworkLayerForChecksum)
+				tc.set(t, udp.SetNetworkLayerForChecksum)
+				tc.set(t, icmp6.SetNetworkLayerForChecksum)
+			}
+			if _, err := tcp.ComputeChecksum(); !errors.Is(err, errNoNetworkLayerForChecksum) {
+				t.Errorf("TCP.ComputeChecksum: err=%v, want %v", err, errNoNetworkLayerForChecksum)
+			}
+			for _, l := range []gopacket.LayerWithChecksum{tcp, udp, icmp6} {
+				if err, _ := l.VerifyChecksum(); !errors.Is(err, errNoNetworkLayerForChecksum) {
+					t.Errorf("%T.VerifyChecksum: err=%v, want %v", l, err, errNoNetworkLayerForChecksum)
+				}
+			}
+		})
+	}
+}
+
+// TestVerifyChecksumZeroAllocs verifies that clipped Contents (forcing a heap
+// allocation under the old append implementation) allocate 0 bytes across all
+// checksummed layers.
+func TestVerifyChecksumZeroAllocs(t *testing.T) {
+	ls := makeChecksumTestLayers(t, 1460, true)
+
+	cases := []struct {
+		name  string
+		layer gopacket.LayerWithChecksum
+	}{
+		{name: "IPv4_TCP", layer: ls.tcp4},
+		{name: "IPv6_TCP", layer: ls.tcp6},
+		{name: "IPv4_UDP", layer: ls.udp4},
+		{name: "IPv6_UDP", layer: ls.udp6},
+		{name: "ICMPv4", layer: ls.icmp4},
+		{name: "ICMPv6", layer: ls.icmp6},
+		{name: "GRE_odd", layer: ls.greOdd},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				if err, res := tc.layer.VerifyChecksum(); err != nil || !res.Valid {
+					t.Fatalf("%s: err=%v res=%+v", tc.name, err, res)
+				}
+			})
+			if allocs != 0 {
+				t.Errorf("%s.VerifyChecksum: got %v allocs/run, want 0", tc.name, allocs)
+			}
+		})
+	}
+	t.Run("TCP_ComputeChecksum", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(100, func() {
+			if c, err := ls.tcp4.ComputeChecksum(); err != nil || c != 0 {
+				t.Fatalf("TCP.ComputeChecksum: c=%#x err=%v", c, err)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("TCP.ComputeChecksum: got %v allocs/run, want 0", allocs)
+		}
+	})
+}
+
+func BenchmarkVerifyChecksum(b *testing.B) {
+	for _, payloadSize := range []int{64, 1460} {
+		ls := makeChecksumTestLayers(b, payloadSize, true)
+		cases := []struct {
+			name  string
+			layer gopacket.LayerWithChecksum
+			size  int
+		}{
+			{name: "IPv4_TCP", layer: ls.tcp4, size: len(ls.tcp4.Contents) + len(ls.tcp4.Payload)},
+			{name: "IPv6_TCP", layer: ls.tcp6, size: len(ls.tcp6.Contents) + len(ls.tcp6.Payload)},
+			{name: "IPv4_UDP", layer: ls.udp4, size: len(ls.udp4.Contents) + len(ls.udp4.Payload)},
+			{name: "IPv6_UDP", layer: ls.udp6, size: len(ls.udp6.Contents) + len(ls.udp6.Payload)},
+			{name: "ICMPv4", layer: ls.icmp4, size: len(ls.icmp4.Contents) + len(ls.icmp4.Payload)},
+			{name: "ICMPv6", layer: ls.icmp6, size: len(ls.icmp6.Contents) + len(ls.icmp6.Payload)},
+			{name: "GRE", layer: ls.gre, size: len(ls.gre.Contents) + len(ls.gre.Payload)},
+			{name: "GRE_odd", layer: ls.greOdd, size: len(ls.greOdd.Contents) + len(ls.greOdd.Payload)},
+		}
+		for _, tc := range cases {
+			b.Run(fmt.Sprintf("%s_%d", tc.name, payloadSize), func(b *testing.B) {
+				b.SetBytes(int64(tc.size))
+				b.ReportAllocs()
+				for b.Loop() {
+					err, res := tc.layer.VerifyChecksum()
+					if err != nil || !res.Valid {
+						b.Fatalf("err=%v res=%+v", err, res)
+					}
+				}
+			})
+		}
+		b.Run(fmt.Sprintf("TCP_ComputeChecksum_%d", payloadSize), func(b *testing.B) {
+			b.SetBytes(int64(len(ls.tcp4.Contents) + len(ls.tcp4.Payload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				c, err := ls.tcp4.ComputeChecksum()
+				if err != nil || c != 0 {
+					b.Fatalf("c=%#x err=%v", c, err)
+				}
+			}
+		})
 	}
 }

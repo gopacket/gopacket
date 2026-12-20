@@ -263,10 +263,8 @@ func (i *ICMPv4) NextLayerType() gopacket.LayerType {
 }
 
 func (i *ICMPv4) VerifyChecksum() (error, gopacket.ChecksumVerificationResult) {
-	bytes := append(i.Contents, i.Payload...)
-
 	existing := i.Checksum
-	verification := gopacket.ComputeChecksum(bytes, 0)
+	verification := computeChecksum2(i.Contents, i.Payload, 0)
 	correct := gopacket.FoldChecksum(verification - uint32(existing))
 	return nil, gopacket.ChecksumVerificationResult{
 		// RFC 1071 receiver test: 0xffff is as valid as 0x0000

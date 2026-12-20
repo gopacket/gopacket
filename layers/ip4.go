@@ -110,8 +110,8 @@ func (ip *IPv4) getIPv4OptionSize() uint8 {
 // finalDstIP returns the address the packet is finally delivered to, which
 // the TCP/UDP pseudo-header uses. While a source route option has addresses
 // left to visit, DstIP is only the next hop and the final destination is the
-// last address of the option (RFC 791).
-func (ip *IPv4) finalDstIP() net.IP {
+// last address of the option (RFC 791). Otherwise fallback is returned.
+func (ip *IPv4) finalDstIP(fallback net.IP) net.IP {
 	for _, opt := range ip.Options {
 		if opt.OptionType != ipv4OptionLSRR && opt.OptionType != ipv4OptionSSRR {
 			continue
@@ -124,7 +124,7 @@ func (ip *IPv4) finalDstIP() net.IP {
 			return net.IP(opt.OptionData[n-4:])
 		}
 	}
-	return ip.DstIP
+	return fallback
 }
 
 // SerializeTo writes the serialized form of this layer into the
@@ -349,18 +349,22 @@ func checkIPv4Address(addr net.IP) (net.IP, error) {
 	return nil, fmt.Errorf("wrong length of %d bytes instead of %d", len(addr), net.IPv4len)
 }
 
-func (ip *IPv4) AddressTo4() error {
-	var src, dst net.IP
-
-	if addr, err := checkIPv4Address(ip.SrcIP); err != nil {
-		return fmt.Errorf("Invalid source IPv4 address (%s)", err)
-	} else {
-		src = addr
+func (ip *IPv4) addressesTo4() (src, dst net.IP, err error) {
+	src, err = checkIPv4Address(ip.SrcIP)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Invalid source IPv4 address (%w)", err)
 	}
-	if addr, err := checkIPv4Address(ip.DstIP); err != nil {
-		return fmt.Errorf("Invalid destination IPv4 address (%s)", err)
-	} else {
-		dst = addr
+	dst, err = checkIPv4Address(ip.DstIP)
+	if err != nil {
+		return nil, nil, fmt.Errorf("Invalid destination IPv4 address (%w)", err)
+	}
+	return src, dst, nil
+}
+
+func (ip *IPv4) AddressTo4() error {
+	src, dst, err := ip.addressesTo4()
+	if err != nil {
+		return err
 	}
 	ip.SrcIP = src
 	ip.DstIP = dst
