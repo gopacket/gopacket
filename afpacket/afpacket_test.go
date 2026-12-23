@@ -158,6 +158,29 @@ func TestVlanHeaderCountedInLength(t *testing.T) {
 	}
 }
 
+// PACKET_FANOUT takes a 4-byte option; passing a Go int would send 8 bytes on
+// 64-bit platforms, which is not part of the original socket option ABI.
+func TestFanoutArg(t *testing.T) {
+	if got := unsafe.Sizeof(fanoutArg(0, 0)); got != 4 {
+		t.Fatalf("PACKET_FANOUT optlen = %d, want 4", got)
+	}
+	for _, test := range []struct {
+		t    FanoutType
+		id   uint16
+		want uint32
+	}{
+		{FanoutHash, 0, 0x00000000},
+		{FanoutHash, 0x1234, 0x00001234},
+		{FanoutLoadBalance, 0xabcd, 0x0001abcd},
+		{FanoutHashWithDefrag, 0x0001, 0x80000001},
+		{FanoutEBPF, 0xffff, 0x0007ffff},
+	} {
+		if got := uint32(fanoutArg(test.t, test.id)); got != test.want {
+			t.Errorf("fanoutArg(%#x, %#x) = %#x, want %#x", test.t, test.id, got, test.want)
+		}
+	}
+}
+
 func TestInsertVlanHeader(t *testing.T) {
 	eth := []byte{1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 0x08, 0x00, 3}
 	tagged := func(tpid ...byte) []byte {
