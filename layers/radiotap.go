@@ -46,7 +46,7 @@ const (
 	RadioTapPresentTxFlags
 	RadioTapPresentRtsRetries
 	RadioTapPresentDataRetries
-	_
+	RadioTapPresentXChannel
 	RadioTapPresentMCS
 	RadioTapPresentAMPDUStatus
 	RadioTapPresentVHT
@@ -115,6 +115,9 @@ func (r RadioTapPresent) RtsRetries() bool {
 }
 func (r RadioTapPresent) DataRetries() bool {
 	return r&RadioTapPresentDataRetries != 0
+}
+func (r RadioTapPresent) XChannel() bool {
+	return r&RadioTapPresentXChannel != 0
 }
 func (r RadioTapPresent) MCS() bool {
 	return r&RadioTapPresentMCS != 0
@@ -1597,6 +1600,14 @@ func (m RadioTapNamespace) decodeRadioTapNamespace(data []byte, offset uint16, p
 		m.DataRetries = uint8(data[offset])
 		offset++
 	}
+	if present.XChannel() {
+		// The contents are not decoded, but the fields after them are located
+		// by their size.
+		if offset, err = radioTapField(data, offset, 4, 8); err != nil {
+			return m, offset, err
+		}
+		offset += 8
+	}
 	if present.MCS() {
 		if offset, err = radioTapField(data, offset, 1, 3); err != nil {
 			return m, offset, err
@@ -1692,7 +1703,7 @@ func (v VendorNamespace) decodeVendorNamespace(data []byte, offset uint16, prese
 }
 
 // radioTapNamespaceMaxLength is an upper bound for what RadioTapNamespace.serializeTo
-// writes: 81 bytes of fields and at most 25 bytes of alignment padding.
+// writes: 89 bytes of fields and at most 28 bytes of alignment padding.
 const radioTapNamespaceMaxLength = 128
 
 // growRadioTapBuffer makes sure that n bytes can be written to buf at offset.
@@ -1872,6 +1883,13 @@ func (m RadioTapNamespace) serializeTo(buf []byte, offset uint16, present RadioT
 	if present.DataRetries() {
 		buf[offset] = m.DataRetries
 		offset++
+	}
+
+	if present.XChannel() {
+		// Not kept by the decoder, so written as zeros to keep the other
+		// fields where the present bitmap says they are.
+		offset += align(offset, 4)
+		offset += 8
 	}
 
 	if present.MCS() {
