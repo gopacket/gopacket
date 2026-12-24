@@ -1909,6 +1909,64 @@ func TestNgTimestampFractionOver64Bits(t *testing.T) {
 	}
 }
 
+// Tests per-interface and per-section if_tsresol, and a negative if_tsoffset
+func TestNgTimestampInterfaceOptions(t *testing.T) {
+	shb := ngFile(0)[:28]
+	// idb returns an Ethernet interface description block with the given options
+	idb := func(options ...uint32) []byte {
+		total := uint32(24 + 4*len(options))
+		return le(append(le(nil, 1, total, 1, 0), le(nil, options...)...), 0, total)
+	}
+	tsresol := func(v uint32) []uint32 { return []uint32{9 | 1<<16, v} }
+	tsoffset := func(v int64) []uint32 { return []uint32{14 | 8<<16, uint32(v), uint32(v >> 32)} }
+	// epb returns an enhanced packet block with a timestamp and no data
+	epb := func(iface uint32, ts uint64) []byte {
+		return le(nil, 6, 32, iface, uint32(ts>>32), uint32(ts), 0, 0, 32)
+	}
+
+	for _, test := range []struct {
+		name string
+		file [][]byte
+		want []time.Time
+	}{
+		{
+			name: "two interfaces",
+			file: [][]byte{
+				shb, idb(tsresol(3)...), idb(tsresol(9)...),
+				epb(1, 1500000000), epb(0, 2500),
+			},
+			want: []time.Time{time.Unix(1, 500000000), time.Unix(2, 500000000)},
+		},
+		{
+			name: "second section",
+			file: [][]byte{
+				shb, idb(tsresol(3)...), epb(0, 1500),
+				shb, idb(tsresol(9)...), epb(0, 2500000000),
+			},
+			want: []time.Time{time.Unix(1, 500000000), time.Unix(2, 500000000)},
+		},
+		{
+			name: "negative offset",
+			file: [][]byte{shb, idb(tsoffset(-100)...), epb(0, 160500000)},
+			want: []time.Time{time.Unix(60, 500000000)},
+		},
+	} {
+		r, err := NewNgReader(bytes.NewReader(bytes.Join(test.file, nil)), DefaultNgReaderOptions)
+		if err != nil {
+			t.Fatalf("%s: init reader failed: %v", test.name, err)
+		}
+		for i, want := range test.want {
+			_, ci, err := r.ReadPacketData()
+			if err != nil {
+				t.Fatalf("%s: read packet %d failed: %v", test.name, i, err)
+			}
+			if !ci.Timestamp.Equal(want) {
+				t.Errorf("%s: packet %d: timestamp = %v, want %v", test.name, i, ci.Timestamp, want.UTC())
+			}
+		}
+	}
+}
+
 func TestNgFileReadGzipPacket(t *testing.T) {
 	test := []byte{
 		0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
