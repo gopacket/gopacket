@@ -567,9 +567,15 @@ const (
 func (h *TPacket) SetFanout(t FanoutType, id uint16) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	arg := int(t) << 16
-	arg |= int(id)
+	// PACKET_FANOUT takes a 32-bit value: (type_flags << 16) | id. Use int32
+	// so optlen is always 4 bytes, even on 64-bit platforms.
+	arg := fanoutArg(t, id)
 	return setsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_FANOUT, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+}
+
+// fanoutArg encodes the PACKET_FANOUT option as a 32-bit int.
+func fanoutArg(t FanoutType, id uint16) int32 {
+	return int32(t)<<16 | int32(id)
 }
 
 // SetPromiscuous sets promiscuous mode to the required value. If it is enabled,
