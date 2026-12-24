@@ -765,7 +765,7 @@ OPTIONS:
 				continue
 			}
 			flags := NgEpbFlags{}
-			flags.FromUint32(binary.LittleEndian.Uint32(r.currentOption.value))
+			flags.FromUint32(r.getUint32(r.currentOption.value))
 			opts.Flags = &flags
 		case ngOptionCodeEpbHash:
 			if r.optionTooShort(1) || len(opts.Hashes) >= ngMaxPacketOptions {
@@ -781,19 +781,19 @@ OPTIONS:
 			if r.optionTooShort(8) {
 				continue
 			}
-			v := binary.LittleEndian.Uint64(r.currentOption.value)
+			v := r.getUint64(r.currentOption.value)
 			opts.DropCount = &v
 		case ngOptionCodeEpbPacketID:
 			if r.optionTooShort(8) {
 				continue
 			}
-			v := binary.LittleEndian.Uint64(r.currentOption.value)
+			v := r.getUint64(r.currentOption.value)
 			opts.PacketID = &v
 		case ngOptionCodeEpbQueue:
 			if r.optionTooShort(4) {
 				continue
 			}
-			v := binary.LittleEndian.Uint32(r.currentOption.value)
+			v := r.getUint32(r.currentOption.value)
 			opts.Queue = &v
 		case ngOptionCodeEpbVerdict:
 			if r.optionTooShort(1) || len(opts.Verdicts) >= ngMaxPacketOptions {
