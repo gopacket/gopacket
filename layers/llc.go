@@ -136,7 +136,10 @@ func (l *LLC) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOpt
 	var igFlag, crFlag byte
 	var length int
 
-	if l.Control&0xFF00 != 0 {
+	// Information and supervisory frames have a two byte control field, even
+	// when its first byte is zero. Only unnumbered frames, with the two low
+	// bits set, have one byte. See DecodeFromBytes.
+	if l.Control&0xFF00 != 0 || l.Control&0x3 != 0x3 {
 		length = 4
 	} else {
 		length = 3
