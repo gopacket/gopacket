@@ -521,3 +521,49 @@ func TestRadioTapDatapadAddress4(t *testing.T) {
 		t.Error("no UDP layer")
 	}
 }
+
+// TestRadioTapXChannel checks that the 8 byte XChannel field (bit 18, aligned
+// to 4) is skipped, so that the fields that follow it are read from the right
+// offset, and that it keeps its place when the header is serialized.
+func TestRadioTapXChannel(t *testing.T) {
+	header := []byte{
+		0x00, 0x00, 0x13, 0x00, // version, pad, length 19
+		0x00, 0x00, 0x0c, 0x00, // present: XChannel (bit 18), MCS (bit 19)
+		0xdd, 0xcc, 0xbb, 0xaa, 0x6c, 0x09, 0x01, 0x14, // XChannel: flags, 2412 MHz, channel 1, max power 20
+		0x07, 0x00, 0x05, // MCS: known 0x07, flags 0, index 5
+	}
+	// A CTS frame followed by its FCS.
+	frame := []byte{0xc4, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}
+
+	check := func(t *testing.T, data []byte) {
+		t.Helper()
+		p := gopacket.NewPacket(data, LayerTypeRadioTap, gopacket.Default)
+		if p.ErrorLayer() != nil {
+			t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+		}
+		rt := p.Layer(LayerTypeRadioTap).(*RadioTap)
+		if rt.Length != uint16(len(header)) {
+			t.Errorf("Length: got %d, want %d", rt.Length, len(header))
+		}
+		mcs := rt.RadioTapValues[0].MCS
+		if mcs.Known != 0x07 || mcs.Flags != 0 || mcs.MCS != 5 {
+			t.Errorf("MCS: got known %#x flags %#x index %d, want known 0x7 flags 0x0 index 5", uint8(mcs.Known), uint8(mcs.Flags), mcs.MCS)
+		}
+		if !bytes.Equal(rt.Payload[:4], frame[:4]) {
+			t.Errorf("payload starts %x, want %x", rt.Payload[:4], frame[:4])
+		}
+	}
+
+	data := append(append([]byte{}, header...), frame...)
+	t.Run("decode", func(t *testing.T) { check(t, data) })
+
+	t.Run("serialize", func(t *testing.T) {
+		p := gopacket.NewPacket(data, LayerTypeRadioTap, gopacket.Default)
+		rt := p.Layer(LayerTypeRadioTap).(*RadioTap)
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true}, rt, gopacket.Payload(frame)); err != nil {
+			t.Fatal(err)
+		}
+		check(t, buf.Bytes())
+	})
+}
