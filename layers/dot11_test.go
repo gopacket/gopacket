@@ -1030,3 +1030,37 @@ func TestDecodeDot11WithoutFCS(t *testing.T) {
 		})
 	}
 }
+
+// TestDot11InformationElementSerialize checks that elements serialize back to
+// the bytes they were decoded from. An element with the ID 255 starts its
+// contents with the extension ID.
+func TestDot11InformationElementSerialize(t *testing.T) {
+	cases := []struct {
+		Name string
+		Data []byte
+	}{
+		{"extension with info", []byte{0xff, 0x05, 0x23, 0x01, 0x02, 0x03, 0x04}},
+		{"extension without info", []byte{0xff, 0x01, 0x23}},
+		{"extension with zero ID", []byte{0xff, 0x03, 0x00, 0xaa, 0xbb}},
+		{"extension without contents", []byte{0xff, 0x00}},
+		{"vendor", []byte{0xdd, 0x07, 0x00, 0x50, 0xf2, 0x02, 0x01, 0x02, 0x03}},
+		{"vendor without type", []byte{0xdd, 0x03, 0x00, 0x50, 0xf2}},
+		{"ssid", []byte{0x00, 0x04, 'T', 'e', 's', 't'}},
+	}
+
+	for _, test := range cases {
+		t.Run(test.Name, func(t *testing.T) {
+			var ie Dot11InformationElement
+			if err := ie.DecodeFromBytes(test.Data, gopacket.NilDecodeFeedback); err != nil {
+				t.Fatal(err)
+			}
+			buf := gopacket.NewSerializeBuffer()
+			if err := ie.SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), test.Data) {
+				t.Errorf("got  %x\nwant %x", buf.Bytes(), test.Data)
+			}
+		})
+	}
+}
