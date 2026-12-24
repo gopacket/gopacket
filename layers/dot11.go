@@ -1256,10 +1256,10 @@ func (m *Dot11) ChecksumValid() bool {
 const dot11MinSerializedLen = 24
 
 func (m Dot11) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOptions) error {
-	// A data frame with ToDS and FromDS set has a 30 byte header: build the
-	// header first, then reserve what it takes. Shorter headers keep the 24
-	// bytes, zero padded, that were always written.
-	var header [30]byte
+	// A data frame with ToDS and FromDS set has a 30 byte header, 32 with QoS
+	// Control: build the header first, then reserve what it takes. Shorter
+	// headers keep the 24 bytes, zero padded, that were always written.
+	var header [32]byte
 	buf := header[:]
 
 	buf[0] = (uint8(m.Type) << 2) | m.Proto
@@ -1291,6 +1291,17 @@ func (m Dot11) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOp
 	if m.Type.MainType() == Dot11TypeData && m.Flags.FromDS() && m.Flags.ToDS() {
 		copy(buf[offset:offset+6], m.Address4)
 		offset += 6
+	}
+
+	if m.Type.QOS() {
+		if m.QOS != nil {
+			buf[offset] = m.QOS.TID&0x0F | uint8(m.QOS.AckPolicy&0x03)<<5
+			if m.QOS.EOSP {
+				buf[offset] |= 0x10
+			}
+			buf[offset+1] = m.QOS.TXOP
+		}
+		offset += 2
 	}
 
 	out, err := b.PrependBytes(max(offset, dot11MinSerializedLen))
