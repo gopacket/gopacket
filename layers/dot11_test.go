@@ -1030,3 +1030,78 @@ func TestDecodeDot11WithoutFCS(t *testing.T) {
 		})
 	}
 }
+
+// TestDot11SerializeQOS checks that the QoS Control field of QoS data frames
+// is written, so that a decoded frame serializes back to the header it was
+// decoded from.
+func TestDot11SerializeQOS(t *testing.T) {
+	addr := func(last byte) []byte { return []byte{0x02, 0x00, 0x00, 0x00, 0x00, last} }
+	frame := func(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
+	llc := []byte{0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x06}
+	fcs := []byte{0x00, 0x00, 0x00, 0x00}
+	// TID 5, EOSP, block ack policy, TXOP 9.
+	qos := []byte{0x05 | 0x10 | 0x60, 0x09}
+
+	cases := []struct {
+		Name string
+		Data []byte
+	}{
+		{"three address QoS data", frame([]byte{0x88, 0x01, 0x00, 0x00}, addr(1), addr(2), addr(3), []byte{0x10, 0x00}, qos, llc, fcs)},
+		{"three address QoS null", frame([]byte{0xc8, 0x01, 0x00, 0x00}, addr(1), addr(2), addr(3), []byte{0x10, 0x00}, qos, fcs)},
+		{"four address QoS data", frame([]byte{0x88, 0x03, 0x00, 0x00}, addr(1), addr(2), addr(3), []byte{0x10, 0x00}, addr(4), qos, llc, fcs)},
+	}
+
+	for _, test := range cases {
+		t.Run(test.Name, func(t *testing.T) {
+			p := gopacket.NewPacket(test.Data, LayerTypeDot11, gopacket.Default)
+			if p.ErrorLayer() != nil {
+				t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+			}
+			dot11 := p.Layer(LayerTypeDot11).(*Dot11)
+			if dot11.QOS == nil {
+				t.Fatal("decoded frame has no QOS")
+			}
+
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{}, dot11, gopacket.Payload(dot11.LayerPayload())); err != nil {
+				t.Fatal(err)
+			}
+			if want := test.Data[:len(test.Data)-len(fcs)]; !bytes.Equal(buf.Bytes(), want) {
+				t.Errorf("Dot11 serialization failed:\ngot  :\n%x\n\nwant :\n%x\n\n", buf.Bytes(), want)
+			}
+		})
+	}
+}
+
+// TestDot11SerializeQOSFields checks that the QoS fields of a Dot11 layer
+// built by hand survive a serialize and decode round trip, and that the
+// payload that follows is not read as QoS Control.
+func TestDot11SerializeQOSFields(t *testing.T) {
+	payload := []byte{0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x06}
+	fcs := []byte{0x00, 0x00, 0x00, 0x00}
+	want := &Dot11QOS{TID: 5, EOSP: true, AckPolicy: Dot11AckPolicyBlock, TXOP: 9}
+	dot11 := &Dot11{
+		Type:     Dot11TypeDataQOSData,
+		Flags:    Dot11Flags(0x01), // ToDS
+		Address1: net.HardwareAddr{0x02, 0, 0, 0, 0, 1},
+		Address2: net.HardwareAddr{0x02, 0, 0, 0, 0, 2},
+		Address3: net.HardwareAddr{0x02, 0, 0, 0, 0, 3},
+		QOS:      want,
+	}
+
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{}, dot11, gopacket.Payload(append(append([]byte{}, payload...), fcs...))); err != nil {
+		t.Fatal(err)
+	}
+	p := gopacket.NewPacket(buf.Bytes(), LayerTypeDot11, gopacket.Default)
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+	}
+	got := p.Layer(LayerTypeDot11).(*Dot11)
+	if got.QOS == nil || *got.QOS != *want {
+		t.Errorf("QOS: got %+v, want %+v", got.QOS, want)
+	}
+	if !bytes.Equal(got.LayerPayload(), payload) {
+		t.Errorf("payload: got %x, want %x", got.LayerPayload(), payload)
+	}
+}
