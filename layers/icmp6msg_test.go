@@ -9,6 +9,7 @@ package layers
 
 import (
 	"bytes"
+	"net"
 	"reflect"
 	"testing"
 
@@ -159,4 +160,66 @@ func TestPacketICMPv6EchoRequest(t *testing.T) {
 		t.Errorf("Echo data not decoded as application layer, got %v", app)
 	}
 	testSerialization(t, p, testPacketICMPv6EchoRequest)
+}
+
+// TestICMPv6OptionsSerializeOrder checks that the options of every NDP message
+// are written in the order they are listed, so that they decode back in the
+// same order.
+func TestICMPv6OptionsSerializeOrder(t *testing.T) {
+	opts := ICMPv6Options{
+		{Type: ICMPv6OptSourceAddress, Data: []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}},
+		{Type: ICMPv6OptMTU, Data: []byte{0x00, 0x00, 0x00, 0x00, 0x05, 0xdc}},
+		{Type: ICMPv6OptTargetAddress, Data: []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}},
+	}
+	target := net.ParseIP("fe80::1")
+	cases := []struct {
+		name  string
+		lt    gopacket.LayerType
+		layer func(ICMPv6Options) gopacket.SerializableLayer
+		got   func(gopacket.Layer) ICMPv6Options
+	}{
+		{"RouterSolicitation", LayerTypeICMPv6RouterSolicitation,
+			func(o ICMPv6Options) gopacket.SerializableLayer { return &ICMPv6RouterSolicitation{Options: o} },
+			func(l gopacket.Layer) ICMPv6Options { return l.(*ICMPv6RouterSolicitation).Options }},
+		{"RouterAdvertisement", LayerTypeICMPv6RouterAdvertisement,
+			func(o ICMPv6Options) gopacket.SerializableLayer { return &ICMPv6RouterAdvertisement{Options: o} },
+			func(l gopacket.Layer) ICMPv6Options { return l.(*ICMPv6RouterAdvertisement).Options }},
+		{"NeighborSolicitation", LayerTypeICMPv6NeighborSolicitation,
+			func(o ICMPv6Options) gopacket.SerializableLayer {
+				return &ICMPv6NeighborSolicitation{TargetAddress: target, Options: o}
+			},
+			func(l gopacket.Layer) ICMPv6Options { return l.(*ICMPv6NeighborSolicitation).Options }},
+		{"NeighborAdvertisement", LayerTypeICMPv6NeighborAdvertisement,
+			func(o ICMPv6Options) gopacket.SerializableLayer {
+				return &ICMPv6NeighborAdvertisement{TargetAddress: target, Options: o}
+			},
+			func(l gopacket.Layer) ICMPv6Options { return l.(*ICMPv6NeighborAdvertisement).Options }},
+		{"Redirect", LayerTypeICMPv6Redirect,
+			func(o ICMPv6Options) gopacket.SerializableLayer {
+				return &ICMPv6Redirect{TargetAddress: target, DestinationAddress: target, Options: o}
+			},
+			func(l gopacket.Layer) ICMPv6Options { return l.(*ICMPv6Redirect).Options }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := gopacket.NewSerializeBuffer()
+			if err := tc.layer(opts).SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			p := gopacket.NewPacket(buf.Bytes(), tc.lt, gopacket.Default)
+			if p.ErrorLayer() != nil {
+				t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+			}
+			got := tc.got(p.Layers()[0])
+			if len(got) != len(opts) {
+				t.Fatalf("got %d options, want %d", len(got), len(opts))
+			}
+			for i := range opts {
+				if got[i].Type != opts[i].Type || !bytes.Equal(got[i].Data, opts[i].Data) {
+					t.Errorf("option %d: got type %v data %x, want type %v data %x", i, got[i].Type, got[i].Data, opts[i].Type, opts[i].Data)
+				}
+			}
+		})
+	}
 }
