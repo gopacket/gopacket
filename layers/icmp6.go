@@ -210,7 +210,7 @@ func (i *ICMPv6) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.Serialize
 	if opts.ComputeChecksums {
 		bytes[2] = 0
 		bytes[3] = 0
-		csum, err := i.computeChecksum(b.Bytes(), IPProtocolICMPv6)
+		csum, err := i.computeChecksum(b.Bytes(), nil, IPProtocolICMPv6)
 		if err != nil {
 			return err
 		}
@@ -264,10 +264,8 @@ func (i *ICMPv6) NextLayerType() gopacket.LayerType {
 }
 
 func (i *ICMPv6) VerifyChecksum() (error, gopacket.ChecksumVerificationResult) {
-	bytes := append(i.Contents, i.Payload...)
-
 	existing := i.Checksum
-	verification, err := i.computeChecksum(bytes, IPProtocolICMPv6)
+	verification, err := i.computeChecksum(i.Contents, i.Payload, IPProtocolICMPv6)
 	if err != nil {
 		return err, gopacket.ChecksumVerificationResult{}
 	}

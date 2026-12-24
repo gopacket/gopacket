@@ -86,7 +86,7 @@ func (u *UDP) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOpt
 		bytes[6] = 0
 		bytes[7] = 0
 
-		csum, err := u.computeChecksum(b.Bytes(), IPProtocolUDP)
+		csum, err := u.computeChecksum(b.Bytes(), nil, IPProtocolUDP)
 		if err != nil {
 			return err
 		}
@@ -148,10 +148,8 @@ func (u *UDP) SetInternalPortsForTesting() {
 }
 
 func (u *UDP) VerifyChecksum() (error, gopacket.ChecksumVerificationResult) {
-	bytes := append(u.Contents, u.Payload...)
-
 	existing := u.Checksum
-	verification, err := u.computeChecksum(bytes, IPProtocolUDP)
+	verification, err := u.computeChecksum(u.Contents, u.Payload, IPProtocolUDP)
 	if err != nil {
 		return err, gopacket.ChecksumVerificationResult{}
 	}

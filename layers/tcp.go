@@ -259,7 +259,7 @@ func (t *TCP) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOpt
 		// zero out checksum bytes in current serialization.
 		bytes[16] = 0
 		bytes[17] = 0
-		csum, err := t.computeChecksum(b.Bytes(), IPProtocolTCP)
+		csum, err := t.computeChecksum(b.Bytes(), nil, IPProtocolTCP)
 		if err != nil {
 			return err
 		}
@@ -270,7 +270,7 @@ func (t *TCP) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOpt
 }
 
 func (t *TCP) ComputeChecksum() (uint16, error) {
-	csum, err := t.computeChecksum(append(t.Contents, t.Payload...), IPProtocolTCP)
+	csum, err := t.computeChecksum(t.Contents, t.Payload, IPProtocolTCP)
 	if err != nil {
 		return 0, err
 	}
@@ -694,10 +694,8 @@ func (t *TCP) SetInternalPortsForTesting() {
 }
 
 func (t *TCP) VerifyChecksum() (error, gopacket.ChecksumVerificationResult) {
-	bytes := append(t.Contents, t.Payload...)
-
 	existing := t.Checksum
-	verification, err := t.computeChecksum(bytes, IPProtocolTCP)
+	verification, err := t.computeChecksum(t.Contents, t.Payload, IPProtocolTCP)
 	if err != nil {
 		return err, gopacket.ChecksumVerificationResult{}
 	}

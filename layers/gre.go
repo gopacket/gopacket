@@ -258,10 +258,8 @@ func (g *GRE) NextLayerType() gopacket.LayerType {
 }
 
 func (g *GRE) VerifyChecksum() (error, gopacket.ChecksumVerificationResult) {
-	bytes := append(g.Contents, g.Payload...)
-
 	existing := g.Checksum
-	verification := gopacket.ComputeChecksum(bytes, 0)
+	verification := computeChecksum2(g.Contents, g.Payload, 0)
 	correct := gopacket.FoldChecksum(verification - uint32(existing))
 	return nil, gopacket.ChecksumVerificationResult{
 		// RFC 1071 receiver test: 0xffff is as valid as 0x0000
