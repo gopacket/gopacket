@@ -115,19 +115,27 @@ func TestBPFFilterAttachedBeforeBind(t *testing.T) {
 
 	filter := udpDstPortFilter(t, matchPort)
 
+	// The kernel hands over a partly filled block only after the block timeout.
+	// Keep it well below readWindow, or a handle may close before it reads a packet.
+	const (
+		blockTimeout = 10 * time.Millisecond
+		readWindow   = 50 * time.Millisecond
+	)
+
 	var matched int
 
 	for range 20 {
 		h, err := NewTPacket(
 			OptInterface("lo"),
 			OptPollTimeout(10*time.Millisecond),
+			OptBlockTimeout(blockTimeout),
 			OptBPFFilter(filter),
 		)
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		deadline := time.Now().Add(50 * time.Millisecond)
+		deadline := time.Now().Add(readWindow)
 
 		for time.Now().Before(deadline) {
 			data, _, err := h.ZeroCopyReadPacketData()
