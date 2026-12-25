@@ -7,6 +7,7 @@
 package layers
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 
@@ -44,5 +45,55 @@ func TestPacketEAPIdentityPadded(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("EAP packet processing failed:\ngot  :\n%#v\n\nwant :\n%#v\n\n", got, want)
+	}
+}
+
+func TestEAPSerializeTo(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		eap  EAP
+		want []byte
+	}{
+		{
+			"response identity",
+			EAP{Code: EAPCodeResponse, Id: 1, Type: EAPTypeIdentity, TypeData: []byte("mallory")},
+			testPacketEAPIdentityPadded[:12],
+		},
+		{
+			// The request usually has no data, but it still has a Type.
+			"request identity",
+			EAP{Code: EAPCodeRequest, Id: 2, Type: EAPTypeIdentity},
+			[]byte{0x01, 0x02, 0x00, 0x05, 0x01},
+		},
+		{
+			"success",
+			EAP{Code: EAPCodeSuccess, Id: 3},
+			[]byte{0x03, 0x03, 0x00, 0x04},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := gopacket.NewSerializeBuffer()
+			if err := tc.eap.SerializeTo(buf, gopacket.SerializeOptions{FixLengths: true}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), tc.want) {
+				t.Errorf("got %x, want %x", buf.Bytes(), tc.want)
+			}
+
+			// Writing the decoded packet without FixLengths gives the same bytes.
+			var got EAP
+			if err := got.DecodeFromBytes(tc.want, gopacket.NilDecodeFeedback); err != nil {
+				t.Fatal(err)
+			}
+			if err := buf.Clear(); err != nil {
+				t.Fatal(err)
+			}
+			if err := got.SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(buf.Bytes(), tc.want) {
+				t.Errorf("round trip: got %x, want %x", buf.Bytes(), tc.want)
+			}
+		})
 	}
 }
