@@ -9,6 +9,7 @@ package layers
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/gopacket/gopacket"
 )
@@ -240,6 +241,58 @@ func TestIGMPv3MembershipReportAuxData(t *testing.T) {
 	for i, w := range want {
 		if got := igmp.GroupRecords[i].MulticastAddress.String(); got != w {
 			t.Errorf("record %d: got %s, want %s", i, got, w)
+		}
+	}
+}
+
+func TestIGMPv3MembershipQueryTimers(t *testing.T) {
+	// RFC 3376 4.1.1 and 4.1.7: both codes use the same encoding, the
+	// first counts tenths of a second and the second whole seconds.
+	for _, test := range []struct {
+		code  uint8
+		value time.Duration
+	}{
+		{0, 0},
+		{10, 10},
+		{125, 125}, // default Query Interval
+		{127, 127},
+		{0x80, 128},   // exp 0, mant 0
+		{0x81, 136},   // exp 0, mant 1
+		{0x8f, 248},   // exp 0, mant 15
+		{0x90, 256},   // exp 1, mant 0
+		{0xab, 864},   // exp 2, mant 11
+		{0xf0, 16384}, // exp 7, mant 0
+		{0xff, 31744}, // exp 7, mant 15
+	} {
+		data := []byte{
+			0x11, test.code, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x02, test.code, 0x00, 0x00,
+		}
+		p := gopacket.NewPacket(data, LayerTypeIGMP, gopacket.Default)
+		igmp, ok := p.Layer(LayerTypeIGMP).(*IGMP)
+		if !ok {
+			t.Fatalf("code %#x: no IGMPv3 layer: %v", test.code, p.ErrorLayer())
+		}
+		if want := test.value * 100 * time.Millisecond; igmp.MaxResponseTime != want {
+			t.Errorf("code %#x: got MaxResponseTime %v, want %v", test.code, igmp.MaxResponseTime, want)
+		}
+		if want := test.value * time.Second; igmp.IntervalTime != want {
+			t.Errorf("code %#x: got IntervalTime %v, want %v", test.code, igmp.IntervalTime, want)
+		}
+	}
+}
+
+func TestIGMPv2MaxResponseTime(t *testing.T) {
+	// RFC 2236 2.2: tenths of a second over the whole range
+	for _, code := range []uint8{0, 100, 127, 128, 200, 255} {
+		data := []byte{0x11, code, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+		p := gopacket.NewPacket(data, LayerTypeIGMP, gopacket.Default)
+		igmp, ok := p.Layer(LayerTypeIGMP).(*IGMPv1or2)
+		if !ok {
+			t.Fatalf("code %d: no IGMPv2 layer: %v", code, p.ErrorLayer())
+		}
+		if want := time.Duration(code) * 100 * time.Millisecond; igmp.MaxResponseTime != want {
+			t.Errorf("code %d: got MaxResponseTime %v, want %v", code, igmp.MaxResponseTime, want)
 		}
 	}
 }
