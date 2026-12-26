@@ -116,7 +116,7 @@ func (i *IGMPv1or2) decodeResponse(data []byte) error {
 		return errors.New("IGMP packet too small")
 	}
 
-	i.MaxResponseTime = igmpTimeDecode(data[1])
+	i.MaxResponseTime = igmpv2MaxResponseTime(data[1])
 	i.Checksum = binary.BigEndian.Uint16(data[2:4])
 	i.GroupAddress = net.IP(data[4:8])
 
@@ -231,12 +231,13 @@ func (i *IGMP) decodeIGMPv3MembershipQuery(data []byte) error {
 		return errors.New("IGMPv3 Membership Query too small #1")
 	}
 
-	i.MaxResponseTime = igmpTimeDecode(data[1])
+	// Max Resp Code counts tenths of a second, QQIC below whole seconds
+	i.MaxResponseTime = 100 * time.Millisecond * igmpv3CodeDecode(data[1])
 	i.Checksum = binary.BigEndian.Uint16(data[2:4])
 	i.SupressRouterProcessing = data[8]&0x8 != 0
 	i.GroupAddress = net.IP(data[4:8])
 	i.RobustnessValue = data[8] & 0x7
-	i.IntervalTime = igmpTimeDecode(data[9])
+	i.IntervalTime = time.Second * igmpv3CodeDecode(data[9])
 	i.NumberOfSources = binary.BigEndian.Uint16(data[10:12])
 
 	if len(data) < 12+int(i.NumberOfSources)*4 {
@@ -250,15 +251,28 @@ func (i *IGMP) decodeIGMPv3MembershipQuery(data []byte) error {
 	return nil
 }
 
-// igmpTimeDecode decodes the duration created by the given byte, using the
-// algorithm in http://www.rfc-base.org/txt/rfc-3376.txt section 4.1.1.
-func igmpTimeDecode(t uint8) time.Duration {
-	if t&0x80 == 0 {
-		return time.Millisecond * 100 * time.Duration(t)
+// igmpv2MaxResponseTime decodes the Max Response Time of an IGMPv2 message, a
+// plain count of tenths of a second (RFC 2236 2.2). The exponential form came
+// with IGMPv3.
+func igmpv2MaxResponseTime(t uint8) time.Duration {
+	return 100 * time.Millisecond * time.Duration(t)
+}
+
+// igmpv3CodeDecode decodes the number held by the Max Resp Code and QQIC
+// fields of an IGMPv3 query (RFC 3376 4.1.1 and 4.1.7). The two fields use
+// different units, which the caller applies.
+//
+//	 0 1 2 3 4 5 6 7
+//	+-+-+-+-+-+-+-+-+
+//	|1| exp | mant  |
+//	+-+-+-+-+-+-+-+-+
+func igmpv3CodeDecode(code uint8) time.Duration {
+	if code < 128 {
+		return time.Duration(code)
 	}
-	mant := (t & 0x70) >> 4
-	exp := t & 0x0F
-	return time.Millisecond * 100 * time.Duration((mant|0x10)<<(exp+3))
+	exp := (code & 0x70) >> 4
+	mant := time.Duration(code & 0x0F)
+	return (mant | 0x10) << (exp + 3)
 }
 
 // LayerType returns LayerTypeIGMP for the V1,2,3 message protocol formats.
@@ -271,7 +285,7 @@ func (i *IGMPv1or2) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) err
 	}
 
 	i.Type = IGMPType(data[0])
-	i.MaxResponseTime = igmpTimeDecode(data[1])
+	i.MaxResponseTime = igmpv2MaxResponseTime(data[1])
 	i.Checksum = binary.BigEndian.Uint16(data[2:4])
 	i.GroupAddress = net.IP(data[4:8])
 
