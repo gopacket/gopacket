@@ -135,8 +135,8 @@ const (
 )
 
 const (
-	NgEpbFlagFCSLengthMask         NgEpbFlag = 0b1111100000 // bits 5-8
-	NgEpbFlagFCSLengthNotAvailable NgEpbFlag = 0            // 0000 if this information is not available
+	NgEpbFlagFCSLengthMask         NgEpbFlag = 0b111100000 // bits 5-8
+	NgEpbFlagFCSLengthNotAvailable NgEpbFlag = 0           // 0000 if this information is not available
 )
 
 const (
@@ -159,7 +159,7 @@ type NgEpbFlags struct {
 }
 
 func NewNgEpbFlagFCSLength(n uint8) NgEpbFlag {
-	return NgEpbFlag(n<<5) & NgEpbFlagFCSLengthMask
+	return NgEpbFlag(n) << 5 & NgEpbFlagFCSLengthMask
 }
 
 func (f *NgEpbFlags) ToUint32() uint32 {

@@ -279,6 +279,22 @@ func TestNgWritePacketWithOptions(t *testing.T) {
 	}
 }
 
+// The FCS length is bits 5-8 of the flags word, bit 9 is "checksum not ready"
+func TestNgEpbFlagsFCSLength(t *testing.T) {
+	for n := uint32(0); n < 16; n++ {
+		flags := NgEpbFlags{FCSLen: NewNgEpbFlagFCSLength(uint8(n))}
+		if got, want := flags.ToUint32(), n<<5; got != want {
+			t.Errorf("FCS length %d: flags word = %#x, want %#x", n, got, want)
+		}
+	}
+
+	var flags NgEpbFlags
+	flags.FromUint32(4<<5 | 1<<9)
+	if want := NewNgEpbFlagFCSLength(4); flags.FCSLen != want {
+		t.Errorf("FCS length with bit 9 set = %#x, want %#x", flags.FCSLen, want)
+	}
+}
+
 type ngDevNull struct{}
 
 func (w *ngDevNull) Write(p []byte) (n int, err error) {
