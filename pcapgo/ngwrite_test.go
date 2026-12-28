@@ -79,6 +79,7 @@ func TestNgWriteComplex(t *testing.T) {
 						TimestampResolution: 3,
 						Statistics: NgInterfaceStatistics{
 							LastUpdate:      time.Unix(1519128000, 195312500).UTC(),
+							Comment:         "test0 statistics",
 							StartTime:       time.Unix(1519128000-100, 195312500).UTC(),
 							EndTime:         time.Unix(1519128000, 195312500).UTC(),
 							PacketsReceived: 100,
