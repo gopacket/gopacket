@@ -303,8 +303,13 @@ func (w *NgWriter) WriteInterfaceStats(intf int, stats NgInterfaceStatistics) er
 		return fmt.Errorf("Can't send statistics for non existent interface %d; have only %d interfaces", intf, w.intf)
 	}
 
-	var scratch [4]ngOption
+	var scratch [5]ngOption
 	i := 0
+	if stats.Comment != "" {
+		scratch[i].code = ngOptionCodeComment
+		scratch[i].raw = stats.Comment
+		i++
+	}
 	if !stats.StartTime.IsZero() {
 		scratch[i].code = ngOptionCodeInterfaceStatisticsStartTime
 		scratch[i].raw = stats.StartTime
