@@ -7,9 +7,12 @@
 package layers
 
 import (
+	"bytes"
 	"container/list"
 	"errors"
 	"fmt"
+
+	"github.com/gopacket/gopacket"
 )
 
 // A DNP3Assembler joins the transport segments of application fragments
@@ -44,8 +47,10 @@ const (
 	DNP3MaxMessage = 16
 )
 
-// Errors returned by DNP3Assembler.Add. Each names why a frame, and the
-// fragment it belonged to, was dropped.
+// Errors of a DNP3Assembler. Add returns the first four, each naming why
+// a frame was dropped: ErrDNP3AsmBadCRC the frame alone, the others with
+// the fragment it belonged to. ErrDNP3AsmMessage is reported in
+// DNP3Fragment.Err.
 var (
 	ErrDNP3AsmBadCRC   = errors.New("DNP3 assembler: frame fails its CRC")
 	ErrDNP3AsmNoStart  = errors.New("DNP3 assembler: segment without a fragment in progress")
@@ -60,8 +65,8 @@ type DNP3CRCPolicy uint8
 
 // DNP3CRCPolicy values.
 const (
-	// DNP3CRCDrop drops the frame and the fragment in progress, as a
-	// device does. It is the default.
+	// DNP3CRCDrop drops the frame alone, as a link layer does: the
+	// fragment in progress waits for a good copy. It is the default.
 	DNP3CRCDrop DNP3CRCPolicy = iota
 	// DNP3CRCKeep assembles the frame all the same, e.g. for captures
 	// whose checksums were rewritten.
@@ -157,8 +162,10 @@ func (a *DNP3Assembler) Streams() int {
 // Add takes the next link frame of a capture, in order, and returns the
 // fragment it completes. It returns nil, nil for a frame that completes
 // none: a link control frame, or a segment of a fragment still in
-// progress. It returns an error when the frame is dropped; the
-// assembler then waits for the next start of a fragment on that stream.
+// progress. It returns an error when the frame is dropped. A frame
+// dropped for its CRC touches no stream, so the fragment in progress
+// continues with the next good frame; after any other error the
+// assembler waits for the next start of a fragment on that stream.
 //
 // d may be reused after Add returns: its user data is copied.
 func (a *DNP3Assembler) Add(d *DNP3) (*DNP3Fragment, error) {
@@ -166,11 +173,12 @@ func (a *DNP3Assembler) Add(d *DNP3) (*DNP3Fragment, error) {
 		return nil, nil
 	}
 
-	s := a.stream(dnp3StreamKey{src: d.Link.Source, dst: d.Link.Destination, dir: d.Link.Dir})
+	// The addresses of a frame that fails its CRC cannot be trusted.
 	if a.CRC == DNP3CRCDrop && !d.CRCValid() {
-		s.reset()
 		return nil, ErrDNP3AsmBadCRC
 	}
+
+	s := a.stream(dnp3StreamKey{src: d.Link.Source, dst: d.Link.Destination, dir: d.Link.Dir})
 
 	if err := s.add(d, dnp3Limit(a.MaxFragment, DNP3MaxFragment)); err != nil {
 		return nil, err
@@ -195,6 +203,48 @@ func (a *DNP3Assembler) Add(d *DNP3) (*DNP3Fragment, error) {
 		f.Err = err
 	}
 	return f, nil
+}
+
+// AddPayload scans one connection's transport payload into link frames
+// with ScanDNP3 and passes them to Add.
+//
+// It returns frames in order, completed fragments, and an incomplete
+// frame in rest. Prepend rest to the next contiguous payload; discard it
+// at datagram boundaries or capture gaps. Connections may share an
+// assembler but need separate rest slices. Invalid starts and bad header
+// CRCs are skipped regardless of CRC policy.
+//
+// err joins Add's errors without stopping the scan. Application decode
+// errors remain in DNP3Fragment.Err; starting frames retain partial
+// decodes in Application even when no fragment completes.
+//
+// Frames own their bytes. rest borrows payload and has no spare capacity;
+// use or copy it before reusing payload.
+func (a *DNP3Assembler) AddPayload(payload []byte) (frames []*DNP3, fragments []*DNP3Fragment, rest []byte, err error) {
+	var errs []error
+	for {
+		// Short of EOF, ScanDNP3 asks for more data rather than fail.
+		n, token, _ := ScanDNP3(payload, false)
+		payload = payload[n:]
+		if token == nil {
+			break
+		}
+
+		// A token is a whole frame: only its application data can fail
+		// to decode, and that is reported with its fragment.
+		d := &DNP3{}
+		_ = d.DecodeFromBytes(bytes.Clone(token), gopacket.NilDecodeFeedback)
+		frames = append(frames, d)
+
+		f, err := a.Add(d)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if f != nil {
+			fragments = append(fragments, f)
+		}
+	}
+	return frames, fragments, payload[:len(payload):len(payload)], errors.Join(errs...)
 }
 
 // stream returns the state of key, most recently used first, dropping

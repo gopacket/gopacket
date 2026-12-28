@@ -96,9 +96,9 @@ const (
 	DNP3FlagLocalForced   DNP3Flag = 0x10
 	DNP3FlagChatterFilter DNP3Flag = 0x20 // binary and double-bit inputs
 	DNP3FlagRollover      DNP3Flag = 0x20 // counters, obsolete
-	DNP3FlagOverRange     DNP3Flag = 0x20 // analog inputs
+	DNP3FlagOverRange     DNP3Flag = 0x20 // analog inputs and outputs
 	DNP3FlagDiscontinuity DNP3Flag = 0x40 // counters
-	DNP3FlagReferenceErr  DNP3Flag = 0x40 // analog inputs
+	DNP3FlagReferenceErr  DNP3Flag = 0x40 // analog inputs and outputs
 	DNP3FlagState         DNP3Flag = 0x80 // binary inputs and outputs
 )
 
@@ -131,7 +131,7 @@ var dnp3FamilyFlags = map[DNP3FlagFamily][]dnp3FlagName{
 	DNP3FlagsBinaryOutput: {{DNP3FlagState, "State"}},
 	DNP3FlagsCounter:      {{DNP3FlagRollover, "Rollover"}, {DNP3FlagDiscontinuity, "Discontinuity"}},
 	DNP3FlagsAnalogInput:  {{DNP3FlagOverRange, "OverRange"}, {DNP3FlagReferenceErr, "ReferenceErr"}},
-	DNP3FlagsAnalogOutput: nil,
+	DNP3FlagsAnalogOutput: {{DNP3FlagOverRange, "OverRange"}, {DNP3FlagReferenceErr, "ReferenceErr"}},
 }
 
 // defined returns the bits the family of f gives a name: none without a
