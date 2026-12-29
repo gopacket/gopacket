@@ -564,6 +564,9 @@ func (i *ICMPv6Options) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback)
 func (i *ICMPv6Options) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOptions) error {
 	for _, opt := range []ICMPv6Option(*i) {
 		length := len(opt.Data) + 2
+		if length%8 != 0 {
+			return fmt.Errorf("invalid ICMPv6 option length %d, it must be a multiple of 8", length)
+		}
 		buf, err := b.PrependBytes(length)
 		if err != nil {
 			return err
