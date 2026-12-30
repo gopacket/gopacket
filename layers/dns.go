@@ -712,6 +712,9 @@ func recSize(rr *DNSResourceRecord) (int, error) {
 	case DNSTypeTXT:
 		l := len(rr.TXTs)
 		for _, txt := range rr.TXTs {
+			if len(txt) > 255 {
+				return 0, errDNSCharStringTooLong
+			}
 			l += len(txt)
 		}
 		return l, nil
@@ -722,6 +725,9 @@ func recSize(rr *DNSResourceRecord) (int, error) {
 		}
 		return 6 + nameSize, nil
 	case DNSTypeNAPTR:
+		if len(rr.NAPTR.Flags) > 255 || len(rr.NAPTR.Service) > 255 || len(rr.NAPTR.Regexp) > 255 {
+			return 0, errDNSCharStringTooLong
+		}
 		replacementSize, err := dnsNameSize(rr.NAPTR.Replacement, rr.rdataMeta())
 		if err != nil {
 			return 0, err
@@ -1991,6 +1997,7 @@ var (
 	errDNSPointerOffsetTooHigh = errors.New("dns offset pointer too high")
 	errDNSIndexOutOfRange      = errors.New("dns index walked out of range")
 	errDNSNameHasNoData        = errors.New("no dns data found for name")
+	errDNSCharStringTooLong    = errors.New("dns character-string is too long, it must be at most 255 bytes")
 
 	errCharStringMissData = errors.New("Insufficient data for a <character-string>")
 

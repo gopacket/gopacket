@@ -1673,3 +1673,50 @@ func testPacketDNSOverUDP() []byte {
 	binary.BigEndian.PutUint16(frame[16:], uint16(len(frame)-14))
 	return frame
 }
+
+// A TXT or NAPTR character-string longer than 255 bytes truncates the
+// length octet to len%256 while all bytes are written, silently corrupting
+// the record. Serialization must reject such records.
+func TestDNSCharStringTooLong(t *testing.T) {
+	long := bytes.Repeat([]byte("a"), 300)
+	short := bytes.Repeat([]byte("a"), 255)
+
+	t.Run("too long", func(t *testing.T) {
+		for _, rr := range []DNSResourceRecord{
+			{Name: []byte("example.com"), Type: DNSTypeTXT, Class: DNSClassIN, TXTs: [][]byte{long}},
+			{Name: []byte("example.com"), Type: DNSTypeNAPTR, Class: DNSClassIN, NAPTR: DNSNAPTR{Flags: long, Service: []byte("U"), Regexp: []byte("!"), Replacement: []byte("example.com")}},
+			{Name: []byte("example.com"), Type: DNSTypeNAPTR, Class: DNSClassIN, NAPTR: DNSNAPTR{Flags: []byte("U"), Service: long, Regexp: []byte("!"), Replacement: []byte("example.com")}},
+			{Name: []byte("example.com"), Type: DNSTypeNAPTR, Class: DNSClassIN, NAPTR: DNSNAPTR{Flags: []byte("U"), Service: []byte("U"), Regexp: long, Replacement: []byte("example.com")}},
+		} {
+			dns := &DNS{Answers: []DNSResourceRecord{rr}}
+			buf := gopacket.NewSerializeBuffer()
+			if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true}, dns); err == nil {
+				t.Errorf("serializing %v record with a 300 byte character-string: got no error, buffer %x", rr.Type, buf.Bytes())
+			}
+		}
+	})
+
+	t.Run("max length", func(t *testing.T) {
+		dns := &DNS{Answers: []DNSResourceRecord{
+			{Name: []byte("example.com"), Type: DNSTypeTXT, Class: DNSClassIN, TXTs: [][]byte{short}},
+			{Name: []byte("example.com"), Type: DNSTypeNAPTR, Class: DNSClassIN, NAPTR: DNSNAPTR{Flags: short, Service: short, Regexp: short, Replacement: []byte("example.com")}},
+		}}
+		buf := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true}, dns); err != nil {
+			t.Fatalf("serializing 255 byte character-strings: %v", err)
+		}
+		dns2 := &DNS{}
+		if err := dns2.DecodeFromBytes(buf.Bytes(), gopacket.NilDecodeFeedback); err != nil {
+			t.Fatalf("could not decode: %v", err)
+		}
+		if want := 2; len(dns2.Answers) != want {
+			t.Fatalf("num answers, want %d got %d", want, len(dns2.Answers))
+		}
+		if got := string(dns2.Answers[0].TXTs[0]); len(got) != 255 {
+			t.Fatalf("decoded TXT string length, want 255 got %d", len(got))
+		}
+		if got := string(dns2.Answers[1].NAPTR.Service); len(got) != 255 {
+			t.Fatalf("decoded NAPTR Service length, want 255 got %d", len(got))
+		}
+	})
+}
