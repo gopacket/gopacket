@@ -160,3 +160,30 @@ func TestPacketICMPv6EchoRequest(t *testing.T) {
 	}
 	testSerialization(t, p, testPacketICMPv6EchoRequest)
 }
+
+// TestICMPv6OptionsSerializeLength checks that serializing an option whose
+// total size (2 header octets + Data) is not a multiple of 8 returns an error
+// instead of writing a truncated length octet and misaligning the buffer.
+func TestICMPv6OptionsSerializeLength(t *testing.T) {
+	t.Run("aligned", func(t *testing.T) {
+		// 6 bytes of Data -> 8 octets total, a single 8-octet unit.
+		opts := ICMPv6Options{{Type: ICMPv6OptMTU, Data: []byte{0, 0, 0, 0, 0x05, 0xdc}}}
+		buf := gopacket.NewSerializeBuffer()
+		if err := opts.SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
+			t.Fatalf("aligned option unexpectedly failed: %v", err)
+		}
+		if got := buf.Bytes(); len(got) != 8 || got[1] != 1 {
+			t.Fatalf("aligned option serialized to %x, want 8 bytes with length 1", got)
+		}
+	})
+
+	t.Run("unaligned", func(t *testing.T) {
+		// 7 bytes of Data -> 9 octets total, not a multiple of 8. The length
+		// octet would be 1 (claiming 8 octets) while 9 are written.
+		opts := ICMPv6Options{{Type: ICMPv6OptMTU, Data: []byte{0, 0, 0, 0, 0, 0, 1}}}
+		buf := gopacket.NewSerializeBuffer()
+		if err := opts.SerializeTo(buf, gopacket.SerializeOptions{}); err == nil {
+			t.Fatalf("unaligned option unexpectedly serialized to %x, want an error", buf.Bytes())
+		}
+	})
+}
